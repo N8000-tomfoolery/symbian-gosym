@@ -1,0 +1,275 @@
+/* gosym: the native TinyGo backend (compiler = "tinygo-native").
+ *
+ * TinyGo compiles the program for armv5-unknown-linux-musleabi (soft float, the Symbian EABI) with its own
+ * conservative GC and the cooperative "tasks" scheduler, into one ARM object. Its Linux runtime calls a few
+ * libc functions; this file supplies those that Open C does not have or that must behave differently on
+ * Symbian. The rest (memcpy, strlen, ...) comes from Open C. e32glue.cpp (shared with the wasm backend)
+ * gives the worker thread, the console and the gs_* platform functions.
+ *
+ * Link: the ld wrapper adds TinyGo's app.o, its two ARM assembly files and --wrap=write (GOSYM_EXTRA_OBJS,
+ * GOSYM_LDFLAGS), so stdout/stderr reach the console and other descriptors reach Open C's write. */
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <setjmp.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include "gosym-config.h"
+#include "gosym-host.h"
+
+extern int main(int argc, char **argv);     /* TinyGo's runtime entry (runtime_unix.go) */
+
+/* ---- exit and abort return to gosym_run ---- */
+static jmp_buf g_exit_jmp;
+static volatile int g_exit_code;
+
+void exit(int code) { g_exit_code = code; longjmp(g_exit_jmp, 1); }
+void abort(void) {
+  static const char m[] = "\ngosym: abort\n";
+  gs_out(2, (const unsigned char *)m, sizeof m - 1);
+  g_exit_code = 134; longjmp(g_exit_jmp, 1);
+}
+int raise(int sig) { (void)sig; return -1; }
+void tinygo_register_fatal_signals(void) {}
+
+/* ---- output: fd 1 and 2 to the console and the debug log; others to Open C ---- */
+typedef int ssize_t_;
+extern ssize_t_ __real_write(int fd, const void *buf, size_t n);
+ssize_t_ __wrap_write(int fd, const void *buf, size_t n) {
+  if (fd == 1 || fd == 2) { gs_out(fd, (const unsigned char *)buf, (unsigned)n); return (ssize_t_)n; }
+  return __real_write(fd, buf, n);
+}
+
+/* ---- environment: empty ---- */
+static char *g_no_env[1] = { 0 };
+char **environ = g_no_env;
+
+/* ---- Linux system calls (from native_svc.S). Go's syscall package makes raw system calls; TinyGo turns
+ * them into "svc #0", which gosym redirects here. Numbers: Linux ARM EABI. Return value: the result, or a
+ * negative errno. Unknown calls return -ENOSYS and are logged once (gosym log: linux syscall N). ---- */
+/* Open C (BSD-style) functions; unistd.h is left out because this file defines its own exit/abort/write. */
+extern int read(int fd, void *buf, size_t n);
+extern int close(int fd);
+extern off_t lseek(int fd, off_t off, int whence);
+extern int unlink(const char *path);
+extern int rmdir(const char *path);
+enum { L_EIO = 5, L_EBADF = 9, L_ENOTTY = 25, L_ESPIPE = 29, L_ENAMETOOLONG = 36, L_ENOSYS = 38, L_ENOTEMPTY = 39 };
+enum {
+  SYS_exit = 1, SYS_read = 3, SYS_write = 4, SYS_close = 6, SYS_getpid = 20, SYS_ioctl = 54, SYS__llseek = 140,
+  SYS_sched_yield = 158, SYS_nanosleep = 162, SYS_fstat64 = 197, SYS_fcntl64 = 221, SYS_gettid = 224,
+  SYS_exit_group = 248, SYS_clock_gettime = 263, SYS_openat = 322, SYS_mkdirat = 323, SYS_fstatat64 = 327,
+  SYS_unlinkat = 328, SYS_getrandom = 384, SYS_clock_gettime64 = 403
+};
+#define URANDOM_FD 0x7ffffff0   /* pseudo descriptor: reads come from gs_random (TRandom) */
+
+/* Open C errno -> Linux errno: 1..34 are the same (both from V7 Unix); a few others differ. */
+static long lerr(void) {
+  int e = errno;
+  if (e > 0 && e <= 34) return -e;
+  if (e == ENAMETOOLONG) return -L_ENAMETOOLONG;
+  if (e == ENOTEMPTY) return -L_ENOTEMPTY;
+  return -L_EIO;
+}
+/* Linux ARM open flags -> Open C. */
+static int oflags(long f) {
+  int o = (int)(f & 3);                         /* O_RDONLY/O_WRONLY/O_RDWR are the same */
+  if (f & 0100) o |= O_CREAT;
+  if (f & 0200) o |= O_EXCL;
+  if (f & 01000) o |= O_TRUNC;
+  if (f & 02000) o |= O_APPEND;
+  if (f & 04000) o |= O_NONBLOCK;
+  return o;                                     /* O_CLOEXEC, O_LARGEFILE, O_DIRECTORY, O_NOCTTY: ignored */
+}
+/* Open C struct stat -> Go's syscall.Stat_t for linux/arm (104 bytes). */
+static void lstat_out(const struct stat *s, unsigned char *d) {
+  uint32_t u32; uint64_t u64; int32_t i32; int64_t i64;
+  memset(d, 0, 104);
+  u32 = (uint32_t)s->st_ino; memcpy(d + 12, &u32, 4);
+  u32 = (uint32_t)s->st_mode; memcpy(d + 16, &u32, 4);
+  u32 = 1; memcpy(d + 20, &u32, 4);                                        /* Nlink */
+  i64 = (int64_t)s->st_size; memcpy(d + 48, &i64, 8);
+  i32 = 4096; memcpy(d + 56, &i32, 4);                                     /* Blksize */
+  i64 = ((int64_t)s->st_size + 511) / 512; memcpy(d + 64, &i64, 8);        /* Blocks */
+  i32 = (int32_t)s->st_atimespec.tv_sec; memcpy(d + 72, &i32, 4); i32 = (int32_t)s->st_atimespec.tv_nsec; memcpy(d + 76, &i32, 4);
+  i32 = (int32_t)s->st_mtimespec.tv_sec; memcpy(d + 80, &i32, 4); i32 = (int32_t)s->st_mtimespec.tv_nsec; memcpy(d + 84, &i32, 4);
+  i32 = (int32_t)s->st_ctimespec.tv_sec; memcpy(d + 88, &i32, 4); i32 = (int32_t)s->st_ctimespec.tv_nsec; memcpy(d + 92, &i32, 4);
+  u64 = (uint64_t)s->st_ino; memcpy(d + 96, &u64, 8);
+}
+static int is_stdio(long fd) { return fd >= 0 && fd <= 2; }
+static void log_unknown(long nr) {
+  static unsigned char seen[512];
+  char m[48]; int i = 0; long v = nr; char d[12]; int k = 0;
+  if (nr >= 0 && nr < 512) { if (seen[nr]) return; seen[nr] = 1; }
+  memcpy(m, "linux syscall ", 14); i = 14;
+  if (v < 0) { m[i++] = '-'; v = -v; }
+  do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 11);
+  while (k) m[i++] = d[--k];
+  memcpy(m + i, " -> ENOSYS", 10); i += 10;
+  gs_log((const unsigned char *)m, (unsigned)i);
+}
+/* One startup line in the debug log: "LABEL 0xA +0xB". */
+static void log_range(const char *label, unsigned long a, unsigned long b) {
+  char m[64]; int i = 0, k; const char *hx = "0123456789abcdef";
+  while (*label && i < 30) m[i++] = *label++;
+  m[i++] = ' '; m[i++] = '0'; m[i++] = 'x';
+  for (k = 28; k >= 0; k -= 4) m[i++] = hx[(a >> k) & 15];
+  m[i++] = ' '; m[i++] = '+'; m[i++] = '0'; m[i++] = 'x';
+  for (k = 28; k >= 0; k -= 4) m[i++] = hx[(b >> k) & 15];
+  gs_log((const unsigned char *)m, (unsigned)i);
+}
+struct ts64 { int64_t sec; int64_t nsec; };
+struct ts32 { int32_t sec; int32_t nsec; };
+long gosym_linux_syscall(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  (void)a3; (void)a4; (void)a5;
+  switch (nr) {
+    case SYS_write:
+      if (a0 == 1 || a0 == 2) { gs_out((int)a0, (const unsigned char *)a1, (unsigned)a2); return a2; }
+      { int r = __real_write((int)a0, (const void *)a1, (size_t)a2); return r < 0 ? lerr() : r; }
+    case SYS_read:
+      if (a0 == 0) return 0;                                       /* stdin: end of file */
+      if (a0 == URANDOM_FD) { gs_random((unsigned char *)a1, (unsigned)a2); return a2; }
+      { int r = read((int)a0, (void *)a1, (size_t)a2); return r < 0 ? lerr() : r; }
+    case SYS_close:
+      if (is_stdio(a0) || a0 == URANDOM_FD) return 0;
+      return close((int)a0) < 0 ? lerr() : 0;
+    case SYS_openat: {                                             /* (dirfd, path, flags, mode): dirfd ignored */
+      const char *path = (const char *)a1; int fd;
+      if (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random")) return URANDOM_FD;
+      fd = open(path, oflags(a2), (int)a3);
+      return fd < 0 ? lerr() : fd;
+    }
+    case SYS_fstat64: {
+      struct stat s;
+      if (is_stdio(a0) || a0 == URANDOM_FD) { memset((void *)a1, 0, 104); ((unsigned char *)a1)[17] = 0x20; return 0; }  /* S_IFCHR */
+      if (fstat((int)a0, &s) < 0) return lerr();
+      lstat_out(&s, (unsigned char *)a1); return 0;
+    }
+    case SYS_fstatat64: {                                          /* (dirfd, path, buf, flags) */
+      struct stat s;
+      if (stat((const char *)a1, &s) < 0) return lerr();
+      lstat_out(&s, (unsigned char *)a2); return 0;
+    }
+    case SYS__llseek: {                                            /* (fd, off_hi, off_lo, result*, whence) */
+      off_t r;
+      if (is_stdio(a0) || a0 == URANDOM_FD) return -L_ESPIPE;
+      r = lseek((int)a0, (off_t)(((uint64_t)(uint32_t)a1 << 32) | (uint32_t)a2), (int)a4);
+      if (r < 0) return lerr();
+      { int64_t v = (int64_t)r; memcpy((void *)a3, &v, 8); }
+      return 0;
+    }
+    case SYS_fcntl64: return 0;                                    /* F_GETFL/F_SETFD...: nothing to do */
+    case SYS_ioctl: return -L_ENOTTY;
+    case SYS_mkdirat: return mkdir((const char *)a1, (mode_t)a2) < 0 ? lerr() : 0;
+    case SYS_unlinkat:                                             /* (dirfd, path, flags): 0x200 = AT_REMOVEDIR */
+      return ((a2 & 0x200) ? rmdir((const char *)a1) : unlink((const char *)a1)) < 0 ? lerr() : 0;
+    case SYS_exit: case SYS_exit_group: exit((int)a0); return 0;
+    case SYS_getpid: case SYS_gettid: return 1;
+    case SYS_sched_yield: return 0;
+    case SYS_getrandom: gs_random((unsigned char *)a0, (unsigned)a1); return a1;
+    case SYS_clock_gettime64: {
+      unsigned long long ns = a0 == 0 ? gs_realtime_ns() : gs_monotonic_ns();
+      struct ts64 *t = (struct ts64 *)a1; t->sec = (int64_t)(ns / 1000000000ull); t->nsec = (int64_t)(ns % 1000000000ull);
+      return 0;
+    }
+    case SYS_clock_gettime: {
+      unsigned long long ns = a0 == 0 ? gs_realtime_ns() : gs_monotonic_ns();
+      struct ts32 *t = (struct ts32 *)a1; t->sec = (int32_t)(ns / 1000000000ull); t->nsec = (int32_t)(ns % 1000000000ull);
+      return 0;
+    }
+    case SYS_nanosleep: {
+      const struct ts32 *t = (const struct ts32 *)a0;
+      gs_sleep_ns((unsigned long long)t->sec * 1000000000ull + (unsigned long long)t->nsec);
+      return 0;
+    }
+    default:
+      log_unknown(nr);
+      return -L_ENOSYS;
+  }
+}
+
+/* ---- heap: TinyGo maps one region (asking 1 GB and halving on failure) and grows inside it.
+ * Symbian commits memory when it is allocated, so the region is capped at a quarter of heap_mb. ---- */
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off) {
+  (void)addr; (void)prot; (void)flags; (void)fd; (void)off;
+  if (len > ((size_t)GOSYM_HEAP_MB << 20) / 4) return (void *)-1;
+  {
+    void *p = malloc(len);
+    if (!p) return (void *)-1;
+    memset(p, 0, len);
+    log_range("heap", (unsigned long)p, (unsigned long)len);
+    return p;
+  }
+}
+
+/* ---- time, random (libc calls of TinyGo's runtime) ---- */
+int __clock_gettime64(int clk, struct ts64 *ts) {
+  unsigned long long ns = clk == 0 ? gs_realtime_ns() : gs_monotonic_ns();
+  ts->sec = (int64_t)(ns / 1000000000ull); ts->nsec = (int64_t)(ns % 1000000000ull);
+  return 0;
+}
+long getrandom(void *buf, size_t len, unsigned flags) { (void)flags; gs_random((unsigned char *)buf, (unsigned)len); return (long)len; }
+
+/* ---- one thread: atomics are plain operations, a futex wait is a sleep ---- */
+/* LLVM calls these for atomics on ARMv5 (Linux provides them through kernel helpers). One thread and cooperative
+ * goroutines: plain operations are atomic enough. */
+#define GS_SYNC(N, T) \
+  T __sync_lock_test_and_set_##N(volatile T *p, T v) { T o = *p; *p = v; return o; } \
+  T __sync_val_compare_and_swap_##N(volatile T *p, T o, T n) { T c = *p; if (c == o) *p = n; return c; } \
+  int __sync_bool_compare_and_swap_##N(volatile T *p, T o, T n) { if (*p == o) { *p = n; return 1; } return 0; } \
+  T __sync_fetch_and_add_##N(volatile T *p, T v) { T o = *p; *p = o + v; return o; } \
+  T __sync_fetch_and_sub_##N(volatile T *p, T v) { T o = *p; *p = o - v; return o; } \
+  T __sync_fetch_and_or_##N(volatile T *p, T v) { T o = *p; *p = o | v; return o; } \
+  T __sync_fetch_and_and_##N(volatile T *p, T v) { T o = *p; *p = o & v; return o; } \
+  T __sync_fetch_and_xor_##N(volatile T *p, T v) { T o = *p; *p = o ^ v; return o; } \
+  T __sync_add_and_fetch_##N(volatile T *p, T v) { return *p += v; } \
+  T __sync_sub_and_fetch_##N(volatile T *p, T v) { return *p -= v; }
+GS_SYNC(1, uint8_t)
+GS_SYNC(2, uint16_t)
+GS_SYNC(4, uint32_t)
+GS_SYNC(8, uint64_t)
+void __sync_synchronize(void) {}
+void tinygo_futex_wait_timeout(uint32_t *addr, uint32_t cmp, uint64_t ns) { if (*addr == cmp) gs_sleep_ns(ns); }
+void tinygo_futex_wait(uint32_t *addr, uint32_t cmp) { (void)addr; (void)cmp; }
+void tinygo_futex_wake(uint32_t *addr) { (void)addr; }
+void tinygo_futex_wake_all(uint32_t *addr) { (void)addr; }
+
+/* ---- globals for the GC: TinyGo reads the ELF program headers at __ehdr_start and scans writable
+ * PT_LOAD segments. Give it one segment: .data + .bss. ---- */
+struct elf_hdr {
+  uint32_t magic; uint8_t cls, data, ver, osabi, abiver, pad[7];
+  uint16_t type, machine; uint32_t version; uintptr_t entry, phoff, shoff; uint32_t flags;
+  uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+struct elf_phdr { uint32_t type; uintptr_t offset, vaddr, paddr, filesz, memsz; uint32_t flags; uintptr_t align; };
+struct fake_elf { struct elf_hdr h; struct elf_phdr ph; };
+struct fake_elf __ehdr_start;
+/* The range comes from Symbian at run time (RProcess::GetMemoryInfo): symdev's E32 writer refuses a
+ * relocation to the linker symbol _end (one past the image). */
+
+static void fill_ehdr(void) {
+  struct fake_elf *e = &__ehdr_start;
+  memset(e, 0, sizeof *e);
+  e->h.magic = 0x464c457f; e->h.cls = 1;
+  e->h.phoff = offsetof(struct fake_elf, ph); e->h.phentsize = sizeof(struct elf_phdr); e->h.phnum = 1;
+  e->ph.type = 1; e->ph.flags = 2 | 4;                       /* PT_LOAD, writable + readable */
+  {
+    unsigned long s, end;
+    gs_data_range(&s, &end);
+    e->ph.vaddr = s; e->ph.memsz = end - s;
+    log_range("gc globals", s, end - s);
+  }
+}
+
+/* ---- run ---- */
+int gosym_run(void) {
+  static char *argv[33];
+  int i, n = gs_argc();
+  if (n > 32) n = 32;
+  for (i = 0; i < n; i++) argv[i] = (char *)gs_argv(i);
+  argv[n] = 0;
+  fill_ehdr();
+  if (setjmp(g_exit_jmp) == 0) g_exit_code = main(n, argv);
+  return g_exit_code;
+}

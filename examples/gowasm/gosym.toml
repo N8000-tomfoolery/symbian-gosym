@@ -1,0 +1,8 @@
+# gosym project file (../../README.md). Other backends: --compiler tinygo (wasm) or --compiler go (wasm, full Go).
+name = "gowasm"
+uid3 = "0xe5800a90"
+compiler = "tinygo-native"
+capabilities = []
+console = true
+heap_mb = 64
+version = "1.0.0"

@@ -1,0 +1,9 @@
+# gosym project file (../../README.md): Go's crypto/tls on the 5800 over the native network driver.
+name = "gotls"
+uid3 = "0xe5800a93"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+console = true
+heap_mb = 64
+iap = 0
+version = "1.0.0"

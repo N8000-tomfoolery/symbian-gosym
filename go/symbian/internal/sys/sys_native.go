@@ -1,0 +1,152 @@
+//go:build gosym_native
+
+// Package sys is the one cgo package of gosym/symbian: thin wrappers around gosym/runtime/symrt.cpp. The public
+// packages (property, ipc, metrics) are pure Go on top of it.
+package sys
+
+/*
+int gs_req_poll(int id);
+int gs_req_outlen(int id, int i);
+void gs_req_release(int id);
+void gs_req_cancel(int id);
+unsigned gs_own_sid(void);
+int gs_prop_define(unsigned cat, unsigned key, int type, int read);
+int gs_prop_delete(unsigned cat, unsigned key);
+int gs_prop_set_int(unsigned cat, unsigned key, int v);
+int gs_prop_get_int(unsigned cat, unsigned key, int *v);
+int gs_prop_set_bytes(unsigned cat, unsigned key, const void *p, int len);
+int gs_prop_get_bytes(unsigned cat, unsigned key, void *p, int max);
+int gs_prop_attach(unsigned cat, unsigned key);
+int gs_prop_subscribe(int h);
+void gs_prop_close(int h);
+int gs_srv_start(const char *name, int len);
+int gs_srv_next(int id, int *session, int *fn, int *slot);
+int gs_msg_int(int s, int i);
+int gs_msg_deslen(int s, int i);
+int gs_msg_desmax(int s, int i);
+int gs_msg_read(int s, int i, void *buf, int max, int off);
+int gs_msg_write(int s, int i, const void *buf, int len, int off);
+int gs_msg_write_int(int s, int i, int v);
+unsigned gs_msg_client_sid(int s);
+int gs_msg_has_cap(int s, int cap);
+void gs_msg_complete(int s, int code);
+void gs_msg_drop(int s);
+int gs_ses_connect(const char *name, int len, int major, int minor, int build, int slots);
+void gs_ses_close(int h);
+int gs_ses_call(int h, int fn, const int *kind, const int *val, const unsigned *ptr, const int *len);
+int gs_proc_start(const char *exe, int elen, const char *args, int alen);
+void gs_proc_rendezvous(int err);
+*/
+import "C"
+
+import "unsafe"
+
+// Supported is true when the Symbian services are there (a gosym native build).
+const Supported = true
+
+func cstr(s string) (*C.char, C.int) {
+	if len(s) == 0 {
+		return nil, 0
+	}
+	return (*C.char)(unsafe.Pointer(unsafe.StringData(s))), C.int(len(s))
+}
+
+func ptr(b []byte) unsafe.Pointer {
+	if len(b) == 0 {
+		return nil
+	}
+	return unsafe.Pointer(&b[0])
+}
+
+func ReqPoll(id int) int          { return int(C.gs_req_poll(C.int(id))) }
+func ReqOutLen(id, i int) int     { return int(C.gs_req_outlen(C.int(id), C.int(i))) }
+func ReqRelease(id int)           { C.gs_req_release(C.int(id)) }
+func ReqCancel(id int)            { C.gs_req_cancel(C.int(id)) }
+func OwnSID() uint32              { return uint32(C.gs_own_sid()) }
+func PropDelete(cat, key uint32) int { return int(C.gs_prop_delete(C.uint(cat), C.uint(key))) }
+
+func PropDefine(cat, key uint32, typ, read int) int {
+	return int(C.gs_prop_define(C.uint(cat), C.uint(key), C.int(typ), C.int(read)))
+}
+func PropSetInt(cat, key uint32, v int) int {
+	return int(C.gs_prop_set_int(C.uint(cat), C.uint(key), C.int(v)))
+}
+func PropGetInt(cat, key uint32) (int, int) {
+	var v C.int
+	r := C.gs_prop_get_int(C.uint(cat), C.uint(key), &v)
+	return int(v), int(r)
+}
+func PropSetBytes(cat, key uint32, b []byte) int {
+	return int(C.gs_prop_set_bytes(C.uint(cat), C.uint(key), ptr(b), C.int(len(b))))
+}
+func PropGetBytes(cat, key uint32, buf []byte) int {
+	return int(C.gs_prop_get_bytes(C.uint(cat), C.uint(key), ptr(buf), C.int(len(buf))))
+}
+func PropAttach(cat, key uint32) int { return int(C.gs_prop_attach(C.uint(cat), C.uint(key))) }
+func PropSubscribe(h int) int        { return int(C.gs_prop_subscribe(C.int(h))) }
+func PropClose(h int)                { C.gs_prop_close(C.int(h)) }
+
+func SrvStart(name string) int {
+	p, n := cstr(name)
+	return int(C.gs_srv_start(p, n))
+}
+
+// SrvNext returns (1, session, fn, slot) for an event, 0 when none is queued, or an error code.
+func SrvNext(id int) (r, session, fn, slot int) {
+	var s, f, sl C.int
+	r = int(C.gs_srv_next(C.int(id), &s, &f, &sl))
+	return r, int(s), int(f), int(sl)
+}
+
+func MsgInt(s, i int) int    { return int(C.gs_msg_int(C.int(s), C.int(i))) }
+func MsgDesLen(s, i int) int { return int(C.gs_msg_deslen(C.int(s), C.int(i))) }
+func MsgDesMax(s, i int) int { return int(C.gs_msg_desmax(C.int(s), C.int(i))) }
+func MsgRead(s, i int, buf []byte, off int) int {
+	return int(C.gs_msg_read(C.int(s), C.int(i), ptr(buf), C.int(len(buf)), C.int(off)))
+}
+func MsgWrite(s, i int, b []byte, off int) int {
+	var z byte
+	p := ptr(b)
+	if p == nil {
+		p = unsafe.Pointer(&z)
+	}
+	return int(C.gs_msg_write(C.int(s), C.int(i), p, C.int(len(b)), C.int(off)))
+}
+func MsgWriteInt(s, i, v int) int    { return int(C.gs_msg_write_int(C.int(s), C.int(i), C.int(v))) }
+func MsgClientSID(s int) uint32      { return uint32(C.gs_msg_client_sid(C.int(s))) }
+func MsgHasCap(s, c int) bool        { return C.gs_msg_has_cap(C.int(s), C.int(c)) != 0 }
+func MsgComplete(s, code int)        { C.gs_msg_complete(C.int(s), C.int(code)) }
+func MsgDrop(s int)                  { C.gs_msg_drop(C.int(s)) }
+func SesClose(h int)                 { C.gs_ses_close(C.int(h)) }
+func ProcRendezvous(err int)         { C.gs_proc_rendezvous(C.int(err)) }
+
+func SesConnect(name string, major, minor, build, slots int) int {
+	p, n := cstr(name)
+	return int(C.gs_ses_connect(p, n, C.int(major), C.int(minor), C.int(build), C.int(slots)))
+}
+
+// SesCall starts an asynchronous SendReceive. The caller keeps args (and their buffers) alive until the request
+// is released.
+func SesCall(h, fn int, args *[4]Arg) int {
+	var kind, val, ln [4]C.int
+	var p [4]C.uint
+	for i, a := range args {
+		kind[i], val[i] = C.int(a.Kind), C.int(a.Val)
+		if len(a.Buf) > 0 {
+			p[i], ln[i] = C.uint(uintptr(unsafe.Pointer(&a.Buf[0]))), C.int(len(a.Buf))
+		}
+		if a.Kind == ArgOut {
+			ln[i] = C.int(cap(a.Buf))
+			if cap(a.Buf) > 0 {
+				p[i] = C.uint(uintptr(unsafe.Pointer(&a.Buf[:1][0])))
+			}
+		}
+	}
+	return int(C.gs_ses_call(C.int(h), C.int(fn), &kind[0], &val[0], &p[0], &ln[0]))
+}
+
+func ProcStart(exe, args string) int {
+	e, en := cstr(exe)
+	a, an := cstr(args)
+	return int(C.gs_proc_start(e, en, a, an))
+}

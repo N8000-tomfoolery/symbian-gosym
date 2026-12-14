@@ -1,0 +1,42 @@
+//go:build !gosym_native
+
+package sys
+
+// Outside a gosym native build there are no Symbian services: every call fails with KErrNotSupported (-5), so
+// programs still build and run their tests on the PC.
+
+const Supported = false
+
+const notSupported = -5
+
+func ReqPoll(id int) int                      { return notSupported }
+func ReqOutLen(id, i int) int                 { return notSupported }
+func ReqRelease(id int)                       {}
+func ReqCancel(id int)                        {}
+func OwnSID() uint32                          { return 0 }
+func PropDefine(cat, key uint32, typ, read int) int { return notSupported }
+func PropDelete(cat, key uint32) int          { return notSupported }
+func PropSetInt(cat, key uint32, v int) int   { return notSupported }
+func PropGetInt(cat, key uint32) (int, int)   { return 0, notSupported }
+func PropSetBytes(cat, key uint32, b []byte) int { return notSupported }
+func PropGetBytes(cat, key uint32, buf []byte) int { return notSupported }
+func PropAttach(cat, key uint32) int          { return notSupported }
+func PropSubscribe(h int) int                 { return notSupported }
+func PropClose(h int)                         {}
+func SrvStart(name string) int                { return notSupported }
+func SrvNext(id int) (r, session, fn, slot int) { return notSupported, 0, 0, 0 }
+func MsgInt(s, i int) int                     { return 0 }
+func MsgDesLen(s, i int) int                  { return notSupported }
+func MsgDesMax(s, i int) int                  { return notSupported }
+func MsgRead(s, i int, buf []byte, off int) int { return notSupported }
+func MsgWrite(s, i int, b []byte, off int) int { return notSupported }
+func MsgWriteInt(s, i, v int) int             { return notSupported }
+func MsgClientSID(s int) uint32               { return 0 }
+func MsgHasCap(s, c int) bool                 { return false }
+func MsgComplete(s, code int)                 {}
+func MsgDrop(s int)                           {}
+func SesConnect(name string, major, minor, build, slots int) int { return notSupported }
+func SesClose(h int)                          {}
+func SesCall(h, fn int, args *[4]Arg) int     { return notSupported }
+func ProcStart(exe, args string) int          { return notSupported }
+func ProcRendezvous(err int)                  {}

@@ -1,0 +1,9 @@
+# gosym project file (../../README.md): the network test of the native backend.
+name = "gonet"
+uid3 = "0xe5800a92"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+console = true
+heap_mb = 64
+iap = 0                    # 0: the access point query at the first network use
+version = "1.0.0"

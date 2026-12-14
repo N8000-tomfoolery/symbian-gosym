@@ -1,0 +1,8 @@
+# gosym project file (../../README.md): self-test of the pure-Go Symbian packages (property, ipc, metrics).
+name = "golib"
+uid3 = "0xe5800a96"
+compiler = "tinygo-native"
+capabilities = []
+console = true
+heap_mb = 64
+version = "1.0.0"

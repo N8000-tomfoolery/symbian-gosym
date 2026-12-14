@@ -1,0 +1,488 @@
+#!/usr/bin/env bash
+# gosym: build Go projects as Nokia 5800 (Symbian 9.4, S60 5th Edition) programs.
+#
+#   wasm:   Go --(tinygo or go, GOOS=wasip1)--> app.wasm --(wasm2c)--> app.c --(GCCE + Open C, symdev)--> .exe/.sisx
+#   native: Go --(tinygo, linux/arm)--> LLVM IR --(svc rewrite, llc)--> app.o --(symdev link, native.c)--> .exe/.sisx
+#
+# Commands (DIR is the Go project with gosym.toml; default: the current directory):
+#   gosym new DIR [--name N] [--uid3 0xE...] [--compiler tinygo|go|tinygo-native]   make a project
+#   gosym build [DIR] [--compiler C] [--debug] [-- GO-BUILD-FLAGS]    -> DIR/build/NAME.exe (+ NAME.debug.elf)
+#   gosym package [DIR] [--compiler C]                                -> DIR/build/NAME.sisx (self-signed)
+#   gosym host [DIR] [--compiler C] [-- ARGS]                         run the same C on the PC (reference)
+#   gosym run [DIR] [--session S] [--wait SEC] [--screenshot PNG] [--stop] [-- ARGS]
+#                                                                     run in qembian (starts the session if needed)
+#   gosym install [DIR] [--session S]                                 install the .sisx in qembian (menu entry)
+#   gosym metrics [DIR] [--session S] [--every SEC]                    the numbers of gosym/symbian/metrics (qembian)
+#   gosym debug [DIR] [--session S] [--break LOC]... [--wait SEC] [-- ARGS]   debug build, start, gdb attached (qembian)
+#   gosym dbg [DIR] [--session S] -- DBG-ARGS                         sydb dbg in that session (bt, eval, next, ...)
+#   gosym clean [DIR]
+#   gosym doctor                                                      check the toolchain
+#
+# Environment (README.md, "Requirements"):
+#   SYMDEV_ENV       a script to source that puts symdev on PATH and sets SYMDEV_GXX/SYMDEV_LD to GCCE (optional
+#                    when they are set already)
+#   OPENC_EPOCROOT   the S60 SDK tree with Open C 1.7 (epoc32/include/stdapis) that symdev builds against
+#   QEMBIAN          a qembian checkout (run, install, metrics, debug)
+#   QEMBIAN_DEVICE   its device profile (default nokia-5800-rm356@60.0.003); GOSYM_SEED: a run to seed new
+#                    sessions from (sydb start --seed), optional
+# Details: README.md.
+set -euo pipefail
+
+G=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+QEMBIAN=${QEMBIAN:-}
+DEVICE=${QEMBIAN_DEVICE:-nokia-5800-rm356@60.0.003}
+SEED=${GOSYM_SEED:-}
+
+die() { echo "gosym: $*" >&2; exit 1; }
+say() { echo "gosym: $*" >&2; }
+put() { cmp -s "$1" "$2" 2>/dev/null || cp "$1" "$2"; }   # copy only on change: keeps symdev's incremental build
+nixpath() {   # store path of a nixpkgs package (its main output), built on first use
+  local p; p=$(nix eval --raw "nixpkgs#$1.outPath" 2>/dev/null) || return 0
+  [ -e "$p" ] || nix build --no-link "nixpkgs#$1" >/dev/null 2>&1 || return 0
+  echo "$p"
+}
+now() { date +%s; }
+toolchain() {   # symdev and GCCE: SYMDEV_ENV (sourced) or the environment. Sets GCCE (the tool prefix). Once.
+  [ -z "${GCCE:-}" ] || return 0
+  if [ -n "${SYMDEV_ENV:-}" ] && [ -z "${GOSYM_ENV_DONE:-}" ]; then
+    [ -f "$SYMDEV_ENV" ] || die "SYMDEV_ENV: no file $SYMDEV_ENV"
+    # shellcheck disable=SC1090
+    . "$SYMDEV_ENV"; GOSYM_ENV_DONE=1
+  fi
+  command -v symdev >/dev/null || die "symdev is not on PATH (set SYMDEV_ENV, README.md)"
+  [ -n "${SYMDEV_GXX:-}" ] || die "set SYMDEV_GXX to GCCE's arm-none-symbianelf-g++ (or SYMDEV_ENV)"
+  GCCE=${SYMDEV_GXX%g++}
+  [ -x "${GCCE}gcc" ] || die "no ${GCCE}gcc (SYMDEV_GXX must be GCCE's g++)"
+}
+
+# ---- arguments ----
+CMD=${1:-help}; shift || true
+DIR=.; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
+if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then DIR=$1; shift; fi
+while [ $# -gt 0 ]; do
+  case $1 in
+    --compiler) COMPILER_OPT=$2; shift 2;;
+    --session) SESSION=$2; shift 2;;
+    --wait) WAIT=$2; shift 2;;
+    --screenshot) SHOT=$(readlink -f "$2"); shift 2;;
+    --stop) STOP=1; shift;;
+    --every) EVERY=$2; shift 2;;
+    --debug) DEBUG_OPT=true; shift;;
+    --break) BREAKS+=("$2"); shift 2;;
+    --name) NAME_OPT=$2; shift 2;;
+    --uid3) UID_OPT=$2; shift 2;;
+    --) shift; EXTRA=("$@"); break;;
+    *) die "unknown option $1 (see the header of $0)";;
+  esac
+done
+
+# ---- project ----
+cfg() {   # cfg KEY DEFAULT: a value from gosym.toml (strings, numbers, booleans, one-line arrays)
+  local v
+  v=$(sed -n -E "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$P/gosym.toml" | head -1 \
+      | sed -E 's/[[:space:]]+#.*$//; s/^"(.*)"$/\1/')
+  echo "${v:-$2}"
+}
+load() {
+  P=$(cd "$DIR" && pwd) || die "no directory $DIR"
+  [ -f "$P/gosym.toml" ] || die "$P has no gosym.toml (make a project with: gosym new DIR)"
+  NAME=$(cfg name "$(basename "$P")"); UID3=$(cfg uid3 ""); COMPILER=${COMPILER_OPT:-$(cfg compiler tinygo)}
+  CAPS_RAW=$(cfg capabilities "[]"); CONSOLE=$(cfg console true); HEAP_MB=$(cfg heap_mb 64); VERSION=$(cfg version 1.0.0)
+  IAP=$(cfg iap 0); [[ $IAP =~ ^[0-9]+$ ]] || die "iap must be a number (0 = ask)"
+  DEBUG=$(cfg debug false); [ -n "$DEBUG_OPT" ] && DEBUG=$DEBUG_OPT
+  # Own Symbian C/C++ files of the project (paths relative to it; keep them out of the Go package directory, for
+  # example in symbian/) and extra libraries. Headers next to a source file are copied too.
+  XSRC=$(cfg sources "[]" | tr -d '[]",' | xargs); XLIBS=$(cfg libraries "[]" | tr -d '[]",' | xargs)
+  [[ $NAME =~ ^[a-z0-9_]+$ ]] || die "name must be lower case letters, digits, _ (got '$NAME')"
+  [[ $UID3 =~ ^0[xX][eE][0-9a-fA-F]{7}$ ]] || die "uid3 must be in 0xE0000000..0xEFFFFFFF (got '$UID3')"
+  case $COMPILER in
+    tinygo|go) BACKEND=wasm;;
+    tinygo-native) BACKEND=native;;
+    *) die "compiler must be tinygo, go or tinygo-native";;
+  esac
+  CAPS=$(echo "$CAPS_RAW" | tr -d '[]",' | xargs)
+  B=$P/build/gosym; S=$B/sym
+}
+
+# ---- build stages ----
+go_to_wasm() {
+  mkdir -p "$B"
+  local t=$(now) go tg flags=()
+  case $CMD in build|package) flags=("${EXTRA[@]}");; esac   # host/run: EXTRA are program arguments
+  go=$(nixpath go); [ -n "$go" ] || die "cannot get nixpkgs#go"
+  if [ "$COMPILER" = tinygo ]; then
+    tg=$(nixpath tinygo); [ -n "$tg" ] || die "cannot get nixpkgs#tinygo"
+    (cd "$P" && PATH=$tg/bin:$go/bin:$PATH tinygo build -target=wasip1 -opt=z -no-debug \
+      -o "$B/app.wasm.new" "${flags[@]}" .)
+  else
+    (cd "$P" && GOOS=wasip1 GOARCH=wasm "$go/bin/go" build -trimpath -ldflags=-s \
+      -o "$B/app.wasm.new" "${flags[@]}" .)
+  fi
+  say "go -> wasm ($COMPILER): $(stat -c %s "$B/app.wasm.new") bytes, $(( $(now) - t )) s"
+}
+wasm_to_c() {
+  mkdir -p "$S/src" "$S/inc" "$S/group" "$B/w2c"
+  if [ -f "$B/app.wasm" ] && cmp -s "$B/app.wasm.new" "$B/app.wasm" && [ -f "$S/src/app.c" ] \
+     && [ "$(cat "$B/compiler" 2>/dev/null)" = "$COMPILER" ]; then
+    rm "$B/app.wasm.new"; say "wasm unchanged: keeping app.c"; return
+  fi
+  mv "$B/app.wasm.new" "$B/app.wasm"; echo "$COMPILER" > "$B/compiler"
+  local wabt; wabt=$(nixpath wabt); [ -n "$wabt" ] || die "cannot get nixpkgs#wabt"
+  "$wabt/bin/wasm2c" "$B/app.wasm" -n app -o "$B/w2c/app.c" 2> >(grep -v 'duplicate import' >&2)
+  # Thumb-1 branches cannot cross the huge generated functions: build this file as ARM.
+  { printf '#if defined(__arm__)\n#pragma GCC target("arm")\n#endif\n'; cat "$B/w2c/app.c"; } > "$B/w2c/app.c.arm"
+  put "$B/w2c/app.c.arm" "$S/src/app.c"; put "$B/w2c/app.h" "$S/inc/app.h"
+  say "wasm -> C: $(( $(stat -c %s "$S/src/app.c") / 1024 )) KB"
+}
+runtime_files() {
+  local wabt t; wabt=$(nixpath wabt); t=$B/rt; rm -rf "$t"; mkdir -p "$t"
+  cp "$wabt"/include/wasm-rt.h "$wabt"/share/wabt/wasm2c/wasm-rt-impl.h "$wabt"/share/wabt/wasm2c/*.inc "$t/"
+  cp "$wabt"/share/wabt/wasm2c/wasm-rt-impl.c "$wabt"/share/wabt/wasm2c/wasm-rt-mem-impl.c "$t/"
+  chmod u+w "$t"/*
+  # Symbian user code has no ELF TLS: thread-locals become globals (one program, one thread).
+  sed -i 's/^#define WASM_RT_THREAD_LOCAL _Thread_local/#define WASM_RT_THREAD_LOCAL/; s/^#define WASM_RT_THREAD_LOCAL __thread/#define WASM_RT_THREAD_LOCAL/' "$t/wasm-rt.h"
+  sed -i '0,/#include <setjmp.h>/s//#include <setjmp.h>\n#ifdef __SYMBIAN32__\n#include "symbian-wasm.h"\n#endif/' "$t/wasm-rt.h"
+  # On Symbian, wasm memory accesses go through gosym_wasm_memcpy (symbian-wasm.h: inline aligned loads).
+  sed -i 's/^#define wasm_rt_memcpy \(.*\)$/#ifdef __SYMBIAN32__\n#define wasm_rt_memcpy gosym_wasm_memcpy\n#else\n#define wasm_rt_memcpy \1\n#endif/' "$t/wasm-rt.h"
+  grep -q 'symbian-wasm.h' "$t/wasm-rt.h" && grep -q 'gosym_wasm_memcpy' "$t/wasm-rt.h" \
+    || die "could not patch wasm-rt.h (wabt changed?)"
+  for f in wasm-rt.h wasm-rt-impl.h "$t"/*.inc; do put "$t/$(basename "$f")" "$S/inc/$(basename "$f")"; done
+  put "$t/wasm-rt-impl.c" "$S/src/wasm-rt-impl.c"; put "$t/wasm-rt-mem-impl.c" "$S/src/wasm-rt-mem-impl.c"
+  put "$G/runtime/wasi.c" "$S/src/wasi.c"; put "$G/runtime/e32glue.cpp" "$S/src/e32glue.cpp"
+  for f in gosym-host.h symbian-wasm.h alloca.h; do put "$G/runtime/$f" "$S/inc/$f"; done
+  # The instantiate call depends on which import modules the program uses (wasi, symbian).
+  local proto call="" a
+  proto=$(grep -m1 '^void wasm2c_app_instantiate(' "$S/inc/app.h") || die "no instantiate function in app.h"
+  while read -r a; do
+    case $a in
+      "struct w2c_wasi__snapshot__preview1*") call+=", wasi";;
+      "struct w2c_symbian*") call+=", sym";;
+      "") ;;
+      *) die "the program imports an unsupported wasm module: $a";;
+    esac
+  done < <(echo "$proto" | sed -E 's/.*\((.*)\);/\1/' | tr ',' '\n' | tail -n +2 | sed 's/^ *//')
+  cat > "$t/gosym-config.h" <<EOF
+/* Generated by gosym from gosym.toml. */
+#define GOSYM_NAME "$NAME"
+#define GOSYM_HEAP_MB $HEAP_MB
+#define GOSYM_CONSOLE $([ "$CONSOLE" = true ] && echo 1 || echo 0)
+#define GOSYM_INSTANTIATE(inst, wasi, sym) wasm2c_app_instantiate((inst)$call)
+EOF
+  put "$t/gosym-config.h" "$S/inc/gosym-config.h"
+}
+# ---- native backend: TinyGo -> ARM object (no wasm) ----
+TINYGO_NATIVE_FLAGS=(-gc=conservative -scheduler=tasks -tags gosym_native)   # + -opt/-no-debug per DEBUG
+# gosym's private TINYGOROOT: symlinks to TinyGo's, with the changes of runtime/tinygo-patches.sh (Go's real
+# crypto/tls instead of TinyGo's netdev stub; a list of all goroutines for gdb). The directory name carries a hash
+# of the patches, so a changed patch makes a new root.
+tinygo_root() {   # tinygo_root TINYGO_STORE_PATH GO_STORE_PATH -> prints the root
+  local tg=$1 go=$2 goroot root h
+  goroot=$(PATH=$tg/bin:$go/bin:$PATH tinygo env GOROOT) || die "tinygo env GOROOT failed"
+  h=$(cat "$G/runtime/tinygo-patches.sh" "$G/runtime/tls-cache.go" | sha256sum | cut -c1-8)
+  root=${XDG_CACHE_HOME:-$HOME/.cache}/gosym/tinygoroot-$(basename "$tg")-$h
+  if [ ! -f "$root/.complete" ]; then
+    rm -rf "$root"; mkdir -p "$root"
+    ln -s "$tg/share/tinygo/lib" "$root/lib"; ln -s "$tg/share/tinygo/targets" "$root/targets"
+    cp -rs "$tg/share/tinygo/src" "$root/src"; chmod -R u+w "$root/src"
+    "$G/runtime/tinygo-patches.sh" "$root/src" "$goroot" "$G/runtime" || die "patching the TinyGo root failed"
+    touch "$root/.complete"
+  fi
+  echo "$root"
+}
+go_to_native() {
+  mkdir -p "$B/native/new" "$S/src" "$S/inc" "$S/group"
+  local t=$(now) go tg llvm n=$B/native flags=() ts o s
+  case $CMD in build|package) flags=("${EXTRA[@]}");; esac
+  go=$(nixpath go); tg=$(nixpath tinygo); llvm=$(nixpath llvmPackages_20.llvm)
+  [ -n "$go" ] && [ -n "$tg" ] && [ -n "$llvm" ] || die "cannot get nixpkgs#go, #tinygo or #llvmPackages_20.llvm"
+  # llc must be the LLVM major version TinyGo was built with (its IR goes through it).
+  PATH=$tg/bin:$go/bin:$PATH tinygo version | grep -q 'LLVM version 20\.' \
+    || die "TinyGo is not on LLVM 20: change llvmPackages_20 in gosym to match 'tinygo version'"
+  # armv5-unknown-linux-musleabi: soft float, the Symbian EABI. Own GC and cooperative goroutines (no threads).
+  local tgroot; tgroot=$(tinygo_root "$tg" "$go")
+  # debug = true: keep DWARF (gdb through sydb dbg, section "Debugging" of README.md) and optimise less.
+  local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
+  (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 \
+    tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${dbg[@]}" -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
+  # Go's syscall package makes raw Linux system calls ("svc #0"). On Symbian svc is a Symbian kernel call:
+  # send each one to native_svc.S -> gosym_linux_syscall() in native.c instead.
+  sed -e 's/asm sideeffect "svc #0", "\([^"]*\)"/asm sideeffect "push {lr}\\0Abl gosym_linux_svc\\0Apop {lr}", "\1,~{cc},~{memory}"/' \
+    "$n/new/app.ll" > "$n/app-sym.ll.new"
+  ! grep -q '"svc #0"' "$n/app-sym.ll.new" || die "an svc #0 in an unknown form is left in the IR"
+  if [ -f "$n/app.o" ] && cmp -s "$n/app-sym.ll.new" "$n/app-sym.ll"; then
+    say "go -> ARM (tinygo-native): unchanged"
+  else
+    mv "$n/app-sym.ll.new" "$n/app-sym.ll"
+    "$llvm/bin/llc" -O2 -filetype=obj -relocation-model=static "$n/app-sym.ll" -o "$n/app.o"
+    say "go -> ARM (tinygo-native): $(( $(stat -c %s "$n/app.o") / 1024 )) KB object, $(( $(now) - t )) s"
+  fi
+  rm -rf "$n/new" "$n/app-sym.ll.new"
+  # TinyGo's ARM assembly (goroutine switch, stack scan, longjmp) and the svc stub, assembled with GCCE.
+  toolchain
+  ts=$tg/share/tinygo/src
+  for s in "$ts/runtime/asm_arm.S" "$ts/internal/task/task_stack_arm.S" "$G/runtime/native_svc.S"; do
+    o=$n/$(basename "$s" .S).o
+    if [ ! -f "$o" ] || [ "$s" -nt "$o" ]; then
+      env -u LD_LIBRARY_PATH "${GCCE}gcc" -march=armv5t -marm -c \
+        -x assembler-with-cpp "$s" -o "$o" || die "assembling $s failed"
+    fi
+  done
+  put "$G/runtime/native.c" "$S/src/native.c"; put "$G/runtime/e32glue.cpp" "$S/src/e32glue.cpp"
+  put "$G/runtime/net.cpp" "$S/src/net.cpp"; put "$G/runtime/symrt.cpp" "$S/src/symrt.cpp"
+  local x h
+  for x in $XSRC; do
+    [ -f "$P/$x" ] || die "sources: no file $P/$x"
+    put "$P/$x" "$S/src/$(basename "$x")"
+    for h in "$(dirname "$P/$x")"/*.h; do [ -f "$h" ] && put "$h" "$S/inc/$(basename "$h")"; done
+  done
+  put "$G/runtime/gosym-host.h" "$S/inc/gosym-host.h"
+  mkdir -p "$B/rt"
+  cat > "$B/rt/gosym-config.h" <<EOF
+/* Generated by gosym from gosym.toml. */
+#define GOSYM_NAME "$NAME"
+#define GOSYM_HEAP_MB $HEAP_MB
+#define GOSYM_CONSOLE $([ "$CONSOLE" = true ] && echo 1 || echo 0)
+#define GOSYM_IAP $IAP
+EOF
+  put "$B/rt/gosym-config.h" "$S/inc/gosym-config.h"
+}
+
+symdev_project() {
+  local t=$B/rt sources="e32glue.cpp wasi.c app.c wasm-rt-impl.c wasm-rt-mem-impl.c"
+  local libs="euser.lib libc.lib libm.lib libpthread.lib charconv.lib random.lib hal.lib"
+  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp"; libs="$libs esock.lib insock.lib commdb.lib"; fi
+  local x; for x in $XSRC; do sources="$sources $(basename "$x")"; done
+  libs="$libs $XLIBS"
+  mkdir -p "$t"
+  cat > "$t/symdev.toml" <<EOF
+[package]
+name = "$NAME"
+version = "$VERSION"
+
+[target]
+device = "nokia-e52"
+
+[language]
+name = "cpp"
+
+[symbian]
+uid3 = "$UID3"
+capabilities = $CAPS_RAW
+vendor = "gosym"
+
+[signing]
+mode = "self-signed"
+EOF
+  printf 'PRJ_PLATFORMS\nGCCE\n\nPRJ_MMPFILES\n%s.mmp\n' "$NAME" > "$t/bld.inf"
+  cat > "$t/app.mmp" <<EOF
+// Generated by gosym from gosym.toml.
+TARGET $NAME.exe
+TARGETTYPE EXE
+UID 0x100039CE $UID3
+CAPABILITY ${CAPS:-None}
+USERINCLUDE ..\\inc
+SYSTEMINCLUDE \\epoc32\\include\\stdapis
+SOURCEPATH ..\\src
+SOURCE $sources
+LIBRARY $libs
+EOF
+  put "$t/symdev.toml" "$S/symdev.toml"; put "$t/bld.inf" "$S/group/bld.inf"; put "$t/app.mmp" "$S/group/$NAME.mmp"
+}
+symdev_env() {
+  toolchain
+  [ -n "${OPENC_EPOCROOT:-}" ] && [ -d "$OPENC_EPOCROOT/epoc32" ] \
+    || die "set OPENC_EPOCROOT to the S60 SDK tree with Open C 1.7 (README.md, Requirements)"
+  export SYMDEV_EPOCROOT=${OPENC_EPOCROOT%/}/
+  export GOSYM_REAL_LD=${GCCE}ld   # (not $SYMDEV_LD: symdev_env can run twice)
+  export SYMDEV_LD=$G/runtime/ld-bigtext.sh   # .data above the code: full Go has ~8 MB of code
+  # symdev recompiles every file on every build: cache the objects (key: flags + preprocessed source).
+  export GOSYM_REAL_CC=${GCCE}g++ GOSYM_OBJ_CACHE=$B/objcache SYMDEV_GXX=$G/runtime/cc-cache.sh
+  if [ "$BACKEND" = native ]; then
+    # TinyGo's object and assembly go on the link line; stdout/stderr writes go through native.c.
+    export GOSYM_EXTRA_OBJS="$B/native/app.o $B/native/asm_arm.o $B/native/task_stack_arm.o $B/native/native_svc.o"
+    export GOSYM_LDFLAGS="--wrap=write"
+    if [ "$DEBUG" = true ]; then export GOSYM_DEBUG_ELF=$P/build/$NAME.debug.elf; else unset GOSYM_DEBUG_ELF; fi
+  else
+    unset GOSYM_EXTRA_OBJS GOSYM_LDFLAGS
+  fi
+}
+build() {
+  load
+  if [ "$BACKEND" = native ]; then go_to_native; else go_to_wasm; wasm_to_c; runtime_files; fi
+  symdev_project; symdev_env
+  local t=$(now)
+  (cd "$S" && env -u LD_LIBRARY_PATH symdev build --offline)
+  cp "$S/build/$NAME.exe" "$P/build/$NAME.exe"
+  say "built $P/build/$NAME.exe ($(( $(stat -c %s "$P/build/$NAME.exe") / 1024 )) KB) in $(( $(now) - t )) s"
+}
+package() {
+  build
+  (cd "$S" && env -u LD_LIBRARY_PATH symdev package --offline)
+  local sis; sis=$(ls "$S/build/"*.sisx | head -1) || die "symdev made no .sisx"
+  cp "$sis" "$P/build/$NAME.sisx"; say "packaged $P/build/$NAME.sisx"
+}
+host() {
+  load
+  if [ "$BACKEND" = native ]; then   # native: a plain TinyGo build for the PC (no gosym runtime involved)
+    local go tg; go=$(nixpath go); tg=$(nixpath tinygo); mkdir -p "$B/host"
+    (cd "$P" && PATH=$tg/bin:$go/bin:$PATH tinygo build -opt=2 -o "$B/host/$NAME" .)
+    "$B/host/$NAME" "${EXTRA[@]}"; return
+  fi
+  go_to_wasm; wasm_to_c; runtime_files
+  local gcc bin=$B/host/$NAME; gcc=$(nixpath gcc); mkdir -p "$B/host"
+  if [ ! -x "$bin" ] || [ -n "$(find "$S/src" "$S/inc" -newer "$bin" -print -quit)" ]; then
+    local t=$(now)
+    "$gcc/bin/gcc" -O1 -w -I"$S/inc" -o "$bin" "$S/src/wasi.c" "$S/src/app.c" "$S/src/wasm-rt-impl.c" \
+      "$S/src/wasm-rt-mem-impl.c" -lm
+    say "host binary $bin ($(( $(now) - t )) s)"
+  fi
+  "$bin" "${EXTRA[@]}"
+}
+
+# ---- qembian ----
+sydb() {
+  [ -n "$QEMBIAN" ] && [ -f "$QEMBIAN/tools/sydb/sydb.py" ] || die "set QEMBIAN to a qembian checkout (README.md)"
+  (cd "$QEMBIAN" && PODMAN_NO_KEEPID=${PODMAN_NO_KEEPID:-1} SYBORG_DEVICE=$DEVICE \
+    nix shell nixpkgs#podman nixpkgs#python3 nixpkgs#gdb -c \
+    env -u LD_LIBRARY_PATH python3 tools/sydb/sydb.py --session "build/$SESSION" "$@")
+}
+ensure_session() {
+  local st; st=$(sydb status 2>&1 || true)   # sydb exits non-zero when no session runs
+  if echo "$st" | grep -q 'no session running'; then
+    say "starting qembian session build/$SESSION"
+    if [ -n "$SEED" ]; then sydb start --seed "$SEED" | tail -1; else sydb start | tail -1; fi
+  fi
+}
+run() {
+  build; ensure_session
+  local log=$QEMBIAN/build/$SESSION/serial.log off res
+  off=$(stat -c %s "$log" 2>/dev/null || echo 0)
+  local a q=()   # sydb joins the arguments with spaces: quote the ones that have spaces (e32glue.cpp splits on them)
+  for a in "${EXTRA[@]}"; do case $a in *" "*) q+=("\"$a\"");; *) q+=("$a");; esac; done
+  res=$(sydb rerun "$P/build/$NAME.exe" gosym:nowait "${q[@]}" --wait "$WAIT" | tail -1)
+  # Program output: "gosym 1: text" (stdout) and "gosym 2: text" (stderr) lines of the serial log.
+  tail -c +$((off + 1)) "$log" | grep -a -E 'gosym( [0-9]| log|:)' \
+    | sed -E 's/^[0-9.]+ //; s/^gosym 1: ?//; s/^gosym 2: ?/[stderr] /'
+  say "process: $res"
+  [ -n "$SHOT" ] && sydb screenshot "$SHOT" | tail -1
+  if [ $STOP = 1 ]; then sydb stop | tail -1; fi
+  echo "$res" | grep -q '"exit"' || say "no exit within ${WAIT}s (still running? raise --wait)"
+}
+# Debug in qembian with gdb (qembian's sydb dbg, docs/sydb.md "Debugger"): a debug build, the program started with
+# gosym:debugwait (it waits before Go starts), gdb attached with the debug ELF, breakpoints, then released.
+debug() {
+  DEBUG_OPT=true
+  build; ensure_session
+  local log=$QEMBIAN/build/$SESSION/serial.log off b a i q=()
+  off=$(stat -c %s "$log" 2>/dev/null || echo 0)
+  for a in "${EXTRA[@]}"; do case $a in *" "*) q+=("\"$a\"");; *) q+=("$a");; esac; done
+  sydb rerun "$P/build/$NAME.exe" gosym:nowait gosym:debugwait "${q[@]}" | tail -1
+  for ((i = 0; i < 60; i++)); do
+    tail -c +$((off + 1)) "$log" | grep -aq "gosym: waiting for the debugger" && break
+    sleep 1
+  done
+  [ $i -lt 60 ] || die "$NAME did not reach the debug wait (see $log)"
+  sydb dbg attach | tail -1
+  sydb dbg symbols "$NAME" "$P/build/$NAME.debug.elf" | tail -1
+  # sydb places .text, .data and .bss; TinyGo's type descriptors are in .rodata (interfaces print their dynamic
+  # type from there). Load the ELF again with every allocated section: code-segment sections by the code offset.
+  local code data bss elf=$P/build/$NAME.debug.elf secs="" sname saddr
+  read -r code data bss < <(tail -c +$((off + 1)) "$log" | grep -a "SYBCODE: .*\\$NAME.exe " | tail -1 \
+    | sed -E 's/.*code=([0-9a-f]+)\+.* data=([0-9a-f]+)\+.* bss=([0-9a-f]+)\+.*/\1 \2 \3/')
+  if [ -n "$bss" ]; then
+    toolchain
+    while read -r sname saddr; do
+      case $sname in
+        .text) ;;
+        .data) secs+=" -s .data 0x$data";;
+        .bss) secs+=" -s .bss 0x$bss";;
+        *) secs+=" -s $sname 0x$(printf %x $((0x$saddr - 0x8000 + 0x$code)))";;
+      esac
+    done < <(env -u LD_LIBRARY_PATH "${GCCE}readelf" -S -W "$elf" 2>/dev/null \
+             | sed -n -E 's/^ *\[ *[0-9]+\] +(\.[^ ]+) +[A-Z_]+ +([0-9a-f]+) .* [A-Z]*A[A-Z]* .*/\1 \2/p')
+    sydb dbg cmd "remove-symbol-file $elf" >/dev/null 2>&1 || true
+    sydb dbg cmd "add-symbol-file $elf -s .text 0x$code$secs" >/dev/null 2>&1 || say "loading all sections failed"
+  fi
+  sydb dbg cmd "source $G/gdb/gosym.py" | tail -1   # info goroutines, goroutine N bt, Go value printers
+  for b in "${BREAKS[@]}"; do sydb dbg break "$b" --thread "$NAME" | tail -1 || say "breakpoint $b not set"; done
+  # Resume, then release the program through P&S (key 0xD0 of its category = 1; gdb cannot write the program's
+  # memory while another process is current), then wait for the first breakpoint.
+  local cat=${UID3#0x}; cat=${cat,,}
+  sydb dbg continue | tail -1
+  sydb prop set "$cat" d0 1 | tail -1
+  if [ ${#BREAKS[@]} -gt 0 ]; then
+    sydb dbg wait "$WAIT" | tail -1
+    sydb dbg bt | tail -25
+  fi
+  say "the phone is stopped in gdb. Go on with: gosym dbg $DIR -- continue|bt|eval EXPR|next|step|finish|detach"
+}
+# sydb dbg in the program's session: gosym dbg [DIR] -- ARGS (for example: -- eval 'n')
+dbg() {   # (gdb announces each goroutine frame that gosym.py views: not useful here)
+  load; sydb dbg "${EXTRA[@]}" | grep -v -E "^#0 +0x[0-9a-f]+ in tinygo_swapTask \\(\\)$"
+}
+# The numbers that gosym/symbian/metrics publishes (P&S in the program's own category), read from qembian.
+metrics() {
+  load
+  local cat=${UID3#0x} n i tmp
+  cat=${cat,,}
+  while :; do
+    n=$(sydb prop get "$cat" ff 2>/dev/null | sed -n 's/.*"value": \([0-9]*\).*/\1/p' | tail -1)
+    [ -n "$n" ] || die "no metrics from $NAME in session $SESSION (not run yet, or it does not use gosym/symbian/metrics)"
+    tmp=$(mktemp)
+    for ((i = 0; i < n; i++)); do
+      sydb prop get "$cat" "$(printf %x $((0x100 + i)))" 2>/dev/null | grep '^{' >> "$tmp" || true
+    done
+    nix shell nixpkgs#python3 -c python3 -I -c '
+import json, sys
+s = "".join(json.loads(l).get("bytes", "") for l in open(sys.argv[1]))
+for k, v in json.loads(s).items():
+    print(f"{k:24} {v}")' "$tmp"
+    rm -f "$tmp"
+    [ -n "$EVERY" ] || break
+    echo "--"; sleep "$EVERY"
+  done
+}
+install() {
+  package; ensure_session
+  sydb sis install "$P/build/$NAME.sisx" --drive E | tail -2
+  say "installed: start it from the menu (Applications) or with: sydb launch $UID3"
+}
+
+# ---- new, clean, doctor ----
+new() {
+  [ ! -e "$DIR/gosym.toml" ] || die "$DIR already has gosym.toml"
+  mkdir -p "$DIR"; local p name uid comp rel
+  p=$(cd "$DIR" && pwd)
+  name=${NAME_OPT:-$(basename "$p" | tr 'A-Z-' 'a-z_' | tr -cd 'a-z0-9_')}
+  uid=${UID_OPT:-$(printf '0xe%07x' $(( (RANDOM << 15 | RANDOM) & 0xfffffff )))}
+  comp=${COMPILER_OPT:-tinygo-native}
+  rel=$(realpath -m --relative-to="$p" "$G/go/symbian")
+  sed -e "s/@NAME@/$name/; s/@UID3@/$uid/; s/@COMPILER@/$comp/" "$G/template/gosym.toml" > "$p/gosym.toml"
+  [ -f "$p/main.go" ] || cp "$G/template/main.go" "$p/main.go"
+  [ -f "$p/go.mod" ] || printf 'module %s\n\ngo 1.21\n\nrequire gosym/symbian v0.0.0\n\nreplace gosym/symbian => %s\n' "$name" "$rel" > "$p/go.mod"
+  [ -f "$p/.gitignore" ] || printf 'build/\n' > "$p/.gitignore"
+  say "made $p (name $name, uid3 $uid, compiler $comp). Next: gosym build $DIR, gosym run $DIR"
+}
+clean() { load; rm -rf "$B" "$P/build/$NAME.exe" "$P/build/$NAME.sisx"; say "cleaned $P/build"; }
+doctor() {
+  local ok=1 p
+  if ( toolchain ); then
+    toolchain; echo "ok      symdev $(command -v symdev)"; echo "ok      GCCE ${GCCE}gcc"
+  else
+    ok=0
+  fi
+  for p in "${OPENC_EPOCROOT:-OPENC_EPOCROOT-unset}/epoc32/include/stdapis/stdio.h" "${QEMBIAN:-QEMBIAN-unset}/tools/sydb/sydb.py"; do
+    if [ -e "$p" ]; then echo "ok      $p"; else echo "MISSING $p"; ok=0; fi
+  done
+  for p in go tinygo wabt gcc; do
+    if [ -n "$(nixpath $p)" ]; then echo "ok      nixpkgs#$p ($(basename "$(nixpath $p)"))"; else echo "MISSING nixpkgs#$p"; ok=0; fi
+  done
+  [ $ok = 1 ] && echo "gosym: ready" || die "fix the missing items (see README.md)"
+}
+
+case $CMD in
+  new) new;; build) build;; package) package;; host) host;; run) run;; install) install;; metrics) metrics;; debug) debug;; dbg) dbg;;
+  clean) clean;; doctor) doctor;;
+  help|-h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//';;
+  *) die "unknown command $CMD (gosym help)";;
+esac

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# gosym: changes to TinyGo's sources in gosym's private TinyGo root (the gosym script, tinygo_root).
+#   tinygo-patches.sh ROOT_SRC GOROOT GOSYM_RUNTIME
+# ROOT_SRC is a symlink copy of TinyGo's src; a patched file is first made a real file. Each patch checks that it
+# applied, so a TinyGo update that moves the code fails the build instead of silently losing the patch.
+set -euo pipefail
+src=$1 goroot=$2 rt=$3
+fail() { echo "tinygo-patches.sh: $*" >&2; exit 1; }
+own() { cp --remove-destination "$(readlink -f "$1")" "$1"; chmod u+w "$1"; }
+
+# 1. Go's real crypto/tls instead of TinyGo's netdev stub. A real directory of file links: TinyGo's GOROOT merge
+#    treats a directory symlink as a file. cache.go needs sync.Map.CompareAndSwap, which TinyGo lacks.
+rm -rf "$src/crypto/tls"
+cp -rs "$goroot/src/crypto/tls" "$src/crypto/tls"
+chmod u+w "$src/crypto/tls"
+rm "$src/crypto/tls/cache.go"
+cp "$rt/tls-cache.go" "$src/crypto/tls/cache.go"
+
+# 2. A list of all live goroutines for gdb (gdb/gosym.py: info goroutines). TinyGo keeps none: a goroutine
+#    that waits on a channel is only reachable from the channel. The stack scheduler (task_stack.go) links each new
+#    task into internal/task.allTasks and unlinks it when it exits.
+f=$src/internal/task/task.go
+own "$f"
+perl -0pi -e 's{(type Task struct \{\n(?:\s*//[^\n]*\n)*\s*Next \*Task\n)}{$1\n\t// gosym: all live goroutines (internal/task.allTasks), for gdb.\n\tAllNext, AllPrev *Task\n}' "$f"
+grep -q 'AllNext, AllPrev \*Task' "$f" || fail "task.go: Task.Next not found"
+
+f=$src/internal/task/task_stack.go
+own "$f"
+perl -0pi -e 's{(\tt := &Task\{\}\n\tt\.state\.initialize\(fn, args, stackSize\)\n)(\tscheduleTask\(t\))}{$1\tt.AllNext = allTasks\n\tif allTasks != nil {\n\t\tallTasks.AllPrev = t\n\t}\n\tallTasks = t\n$2}' "$f"
+perl -0pi -e 's{(func taskExit\(\) \{\n(?:\s*//[^\n]*\n)*)(\tPause\(\))}{$1\tif t := Current(); t != nil {\n\t\tif t.AllPrev != nil {\n\t\t\tt.AllPrev.AllNext = t.AllNext\n\t\t} else {\n\t\t\tallTasks = t.AllNext\n\t\t}\n\t\tif t.AllNext != nil {\n\t\t\tt.AllNext.AllPrev = t.AllPrev\n\t\t}\n\t}\n$2}' "$f"
+printf '\n// gosym: the list of all live goroutines (head), for gdb.\nvar allTasks *Task\n' >> "$f"
+grep -q 'allTasks = t$' "$f" || fail "task_stack.go: start() not found"
+grep -q 'allTasks = t.AllNext' "$f" || fail "task_stack.go: taskExit() not found"

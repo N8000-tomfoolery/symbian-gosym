@@ -1,0 +1,362 @@
+# symbian-gosym
+
+`gosym` builds a normal Go project as a Symbian 9.4 (S60 5th Edition) program: an EXE or a self-signed `.sisx`.
+It comes with Go packages for Symbian services (Publish & Subscribe, client/server IPC, metrics, networking), so
+programs need no C++ of their own, and with gdb support for debugging in an emulator.
+
+Developed on and for the Nokia 5800 XpressMusic (RM-356, firmware v60.0.003). The output should run on other
+S60 5th Edition phones and probably on S60 3rd Edition FP2 (Open C 1.7); that is not tested.
+
+Two backends:
+
+```
+wasm:    Go project --(tinygo or go, GOOS=wasip1)--> app.wasm --(wasm2c)--> app.c --(GCCE 12.1 + Open C 1.7, symdev)--> NAME.exe
+native:  Go project --(tinygo, linux/arm GOARM=5)--> LLVM IR --(svc rewrite, llc)--> app.o --(symdev link + native.c)--> NAME.exe
+```
+
+Both give native ARM code; no interpreter runs on the phone. The native backend (`compiler = "tinygo-native"`)
+is much faster and smaller and has files, networking and TLS; the wasm backend has the full Go runtime
+(`compiler = "go"`).
+
+## Status
+
+| Part | State |
+|---|---|
+| Both backends, goroutines, timers, files (native) | works in emulation (qembian with the 5800 ROM) |
+| Networking (`net`, `net/http`) and Go's own `crypto/tls` (native) | works in emulation (qembian's emulated WLAN) |
+| Go packages for P&S, IPC, metrics | works in emulation (`examples/golib`: 18 checks) |
+| Source-level debugging, goroutine list, Go value printers (gdb) | works in emulation only |
+| Real Nokia 5800 | **not tested yet** |
+
+## Requirements
+
+- Linux with [Nix](https://nixos.org): gosym takes Go, TinyGo (0.41), wabt, LLVM 20 (`llc`, must match TinyGo's
+  LLVM) and gcc from nixpkgs.
+- The GCCE 12.1 cross compiler (`arm-none-symbianelf-*`, built from
+  [GCC4Symbian](https://github.com/fedor4ever/GCC4Symbian)) and [symdev](https://github.com/4akloon/symdev).
+  Tested only with symdev built with two local patches (an S60 5th Edition package platform, privileged
+  capabilities); plain symdev is not tested. Set `SYMDEV_ENV` to a script that gosym sources and that puts
+  `symdev` on `PATH` and sets `SYMDEV_GXX` and `SYMDEV_LD` to GCCE's `g++` and `ld`; or set those yourself.
+- An S60 SDK tree with Open C 1.7 (`epoc32/include/stdapis`), for example the S60 3rd Edition FP2 SDK with the Open C
+  plugin: set `OPENC_EPOCROOT` to it.
+- For `run`, `install`, `metrics`, `debug`, `dbg`: [qembian](https://github.com/emgfc/qembian) with a 5800 ROM (set
+  `QEMBIAN` to the checkout; `QEMBIAN_DEVICE` is its device profile, default `nokia-5800-rm356@60.0.003`;
+  optional `GOSYM_SEED`: a run directory that new sessions start from, `sydb start --seed`). qembian runs in
+  podman; `PODMAN_NO_KEEPID` defaults to 1.
+
+`gosym doctor` checks all of this.
+
+## Quick start
+
+```
+./gosym doctor                     # check the toolchain
+./gosym new ~/src/hello            # project from the template (gosym.toml, go.mod, main.go)
+./gosym host ~/src/hello           # run on the PC (fast check)
+./gosym run ~/src/hello -- a b     # build, run in qembian, show the output
+./gosym install ~/src/hello        # .sisx into qembian: the app is in the phone's menu
+./gosym package ~/src/hello        # -> ~/src/hello/build/hello.sisx for the real phone
+```
+
+Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
+to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
+`examples/golib` (the Symbian packages).
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `new DIR [--name N] [--uid3 0xE...] [--compiler tinygo\|go\|tinygo-native]` | Make a project. Without `--uid3`, a random UID3 in 0xE0000000..0xEFFFFFFF |
+| `build [DIR] [--compiler C] [--debug] [-- GO-BUILD-FLAGS]` | Make `DIR/build/NAME.exe` (with `--debug` also `NAME.debug.elf`) |
+| `package [DIR]` | Build, then make the self-signed `DIR/build/NAME.sisx` |
+| `host [DIR] [-- ARGS]` | Run on the PC: wasm backends compile the same C; tinygo-native makes a plain TinyGo PC build |
+| `run [DIR] [--session S] [--wait SEC] [--screenshot PNG] [--stop] [-- ARGS]` | Build, run in qembian, print stdout, stderr and `symbian.Log` lines |
+| `install [DIR] [--session S]` | Package and install in qembian (menu entry, starts with a console) |
+| `metrics [DIR] [--session S] [--every SEC]` | Print the numbers the program publishes with `gosym/symbian/metrics` (qembian session) |
+| `debug [DIR] [--break LOC]... [--wait SEC] [--session S] [-- ARGS]` | Debug build, start in qembian, gdb attached with symbols, breakpoints, run to the first one (section "Debugging") |
+| `dbg [DIR] [--session S] -- ARGS` | `sydb dbg ARGS` in that session: `bt`, `eval EXPR`, `next`, `step`, `finish`, `continue`, `break LOC`, `delete`, `detach` |
+| `clean [DIR]` | Remove `DIR/build/gosym` and the outputs |
+| `doctor` | Check GCCE, symdev, the Open C SDK tree, qembian and the nixpkgs tools |
+
+`run` and `install` use the qembian session `$QEMBIAN/build/sydb-gosym` and start it if it does not run.
+Stop it with `--stop` on the last run, or with `sydb ... --session build/sydb-gosym stop`.
+
+## gosym.toml
+
+```
+name = "hello"            # EXE and package name: lower case letters, digits, _
+uid3 = "0xebaf4cb8"       # unprotected range 0xE0000000..0xEFFFFFFF, unique per app
+compiler = "tinygo"       # tinygo, go or tinygo-native
+capabilities = []         # user capabilities only, e.g. ["NetworkServices"]
+console = true            # text console window on the phone
+heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap)
+iap = 0                   # native networking: access point id; 0 = the phone asks at the first network use
+sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
+libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
+debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
+version = "1.0.0"
+```
+
+`--compiler` on the command line overrides `compiler`.
+
+Own C/C++ code (native backend), when the Go packages below do not cover a Symbian API: list the files in `sources`
+(keep them out of the Go package directory, for example in `symbian/`; headers next to them are copied too) and
+libraries in `libraries`. Go calls them through cgo declarations; TinyGo's check link needs weak stand-ins in a `.c`
+file of the package (pattern: `go/symbian/internal/sys/sys_native.c`). `console = false` gives a program without a
+window, for example a server.
+
+| Compiler | Backend | EXE size (`examples/gowasm`) | Build | Notes |
+|---|---|---|---|---|
+| `tinygo-native` | native | ~150 KB | ~10 s | Fastest by far (section "Speed"); files work; TinyGo's standard library subset |
+| `tinygo` (0.41) | wasm | ~0.5 MB | ~15 s | Deep recursion can hit the call depth limit (below) |
+| `go` (1.26) | wasm | ~4 MB | ~3 min first build (~3 GB RAM for the C compile), ~3 s when the Go code did not change | The full Go runtime and standard library |
+
+Recommendation: `tinygo-native`, unless the program needs a package that TinyGo does not support.
+
+## The program on the phone
+
+| Go feature | On the 5800 |
+|---|---|
+| `fmt.Print*`, `os.Stdout`, `os.Stderr` | The console window and the debug log (lines `gosym 1:`, `gosym 2:`) |
+| `os.Args` | `argv[0]` = name, then the process command line (spaces separate, "quotes" group) |
+| `time.Now` | Phone time (UTC) |
+| `time.Sleep`, timers | Real waits (`User::AfterHighRes`) |
+| `crypto/rand` | `TRandom::RandomL` (random.dll in ROM) |
+| Goroutines, channels, maps, GC | Yes (the Go or TinyGo runtime, compiled to ARM) |
+| Files (`os.Open`, `ReadFile`, `WriteFile`, `Stat`, `Remove`, `Mkdir`) | native: yes, through Open C (paths like `E:/dir/file`). wasm: not yet (`function not implemented`) |
+| `net`, `net/http` (TCP, UDP, DNS, listen) | native: yes (section "Networking"; needs NetworkServices). wasm: no |
+| `crypto/tls`, HTTPS | native: yes, Go's own TLS 1.3 and 1.2 (section "TLS"). Roots: `C:\etc\ssl\certs\ca-certificates.crt` |
+| Directory listing | Not yet |
+| `os.Stdin` | End of file |
+
+## Symbian packages (pure Go)
+
+The module `gosym/symbian` (`go/symbian`; a new project gets it through a `replace` line in `go.mod`) wraps
+Symbian services so that programs need no C++ of their own. Native backend; in other builds the calls fail with
+`KErrNotSupported` (or use stand-ins), so programs still build and test on the PC.
+
+| Package | What |
+|---|---|
+| `gosym/symbian` | `Log` (debug log), `Ticks`, `OnPhone`; networking: importing it registers the Symbian netdev for `net` (`SetIAP`, `IAP`, `NetUp`) |
+| `gosym/symbian/property` | Publish & Subscribe: `Define` (own category `Own()` needs no capability), `SetInt`/`GetInt`, `SetBytes`/`GetBytes`, `Watch` + `Wait` for changes |
+| `gosym/symbian/ipc` | Client/server IPC. Server: `Serve(name)`, `Events()` (Opened, Request, Closed), `Message` with `Int`, `Read`, `Write`, `WriteInt`, `MaxLen`, `ClientSID`, `HasCapability`, `Complete` (now or later). Client: `Connect`/`Dial` (starts the server EXE), `Call`/`Start`+`Wait` with `Int`, `In`, `Out` arguments. `Rendezvous` for servers started on demand |
+| `gosym/symbian/metrics` | expvar-like numbers in P&S: `Counter(name)` with `Add`/`Set`, `Start(interval)`, `Publish`. The runtime's numbers (uptime, heap, allocations) are always included |
+| `gosym/symbian/metrics/auto` | `import _ "gosym/symbian/metrics/auto"`: publish the runtime numbers every 2 s, no code |
+
+Waiting (an IPC call, a property change) never blocks the program: the packages poll the request and let other
+goroutines run in between (`internal/sys.Await`: yield, then sleeps of 1 to 20 ms). An IPC server runs in a helper
+thread of the runtime (`CServer2` with its own active scheduler) that only queues messages; Go reads, writes and
+completes them. Tested by `examples/golib` (18 checks, qembian 2026-12-14). A TLS service (Go's `crypto/tls` behind Symbian IPC)
+has been written as a pure-Go server with these packages.
+
+Metrics layout (the program's own category, readable by any process): key 1, 2, ... one integer per metric in
+registration order (runtime first: `uptime_s`, `heap_alloc`, `heap_sys`, `total_alloc`, `mallocs`, `frees`,
+`live_objects`), key 0xFF the number of JSON chunks, keys 0x100.. the JSON `{"name": value, ...}` in chunks of 250
+bytes. On the PC: `gosym metrics DIR [--session S] [--every SEC]`; on the phone: any Publish & Subscribe viewer.
+
+At the end of the program the console shows `[exit N] Press a key` and waits. `gosym run` passes the token
+`gosym:nowait` on the command line to skip the wait.
+
+## The native backend (tinygo-native)
+
+TinyGo compiles for `linux/arm`, `GOARM=5` (`armv5-unknown-linux-musleabi`: soft float, the Symbian EABI), with its
+conservative GC and the cooperative `tasks` scheduler (no OS threads), to LLVM IR. Three things make that run on
+Symbian:
+
+1. **System calls.** Go's `syscall` package makes raw Linux system calls; TinyGo emits them as `svc #0`. On Symbian
+   `svc` is a Symbian kernel call (the first attempt died with KERN-EXEC 3 in `prlimit64`). gosym rewrites each
+   `svc #0` in the IR to a call to `runtime/native_svc.S`, which saves all registers and calls
+   `gosym_linux_syscall()` in `runtime/native.c`. That maps Linux calls to Open C: `openat`, `read`, `write`,
+   `close`, `fstat64`, `fstatat64`, `_llseek`, `mkdirat`, `unlinkat`, clocks, `nanosleep`, `getrandom`, exit.
+   `/dev/urandom` is a pseudo file on `TRandom`. Others return `ENOSYS` and log `gosym log: linux syscall N`
+   once (`prlimit64`, 369, is expected).
+2. **libc calls of TinyGo's runtime** (`native.c`): `mmap` for the heap (a `malloc` of up to `heap_mb`/4, committed
+   at once), the clocks, `getrandom`, `exit`/`abort` back to the worker thread, single-thread `__sync_*` atomics,
+   futex waits as sleeps, and `write` (with `ld --wrap=write`) so that fd 1 and 2 reach the console.
+3. **GC roots.** TinyGo finds globals through the ELF program headers at `__ehdr_start`; `native.c` makes a fake
+   header with one segment, the EXE's `.data` + `.bss` from `RProcess::GetMemoryInfo` (symdev's E32 writer refuses
+   a relocation to the linker symbol `_end`).
+
+`llc` comes from `nixpkgs#llvmPackages_20.llvm` and must match TinyGo's LLVM version (gosym checks it).
+TinyGo's ARM assembly (`asm_arm.S`, `task_stack_arm.S`) and `native_svc.S` are assembled with GCCE; the ld wrapper
+puts them and `app.o` on symdev's link line (`GOSYM_EXTRA_OBJS`).
+
+The `gosym/symbian` package calls `gs_log` and `gs_ticks_ms` through cgo in a native build. TinyGo links a check
+build before it writes the IR, so `symbian_native.c` gives weak stand-ins for that check.
+
+## Networking (native backend)
+
+TinyGo's `net` package does not use system calls: it sends every socket operation to a "netdev" driver.
+`gosym/symbian` registers a Symbian one when the program imports it (`//go:linkname net.useNetdev`), on
+`runtime/net.cpp`:
+
+- One `RConnection` for the process, started at the first network use (or `symbian.NetUp()`): with the IAP from
+  `symbian.SetIAP(id)` or `iap` in `gosym.toml` without a query (`ECommDbDialogPrefDoNotPrompt`), or, with 0, the
+  phone's access point query (`ECommDbDialogPrefPrompt`). `symbian.IAP()` gives the IAP that was used.
+- `RSocket` (TCP, UDP) and `RHostResolver` on that connection. IPv4 only. Up to 32 sockets.
+- Asynchronous: Go starts a request and polls it (`gs_net_poll`, at most 10 ms per poll) and yields to other
+  goroutines in between, so a slow socket or the access point query does not stop the program. Read and write
+  deadlines cancel the request.
+- Needs `capabilities = ["NetworkServices"]`; without it, errors say "permission denied (add NetworkServices ...)".
+- Errors are `*symbian.Error` with the Symbian code (for example -34 connection refused, -5120 no such host,
+  -3 cancelled when the access point query is closed).
+
+The program must import `gosym/symbian` (the template does). Test program: `examples/gonet` (its README has the qembian
+Wi-Fi recipe). Verified in qembian 2026-12-14: query and connection, DNS, HTTP, TCP, UDP, listen/accept, deadline.
+
+## TLS (native backend)
+
+TinyGo replaces `crypto/tls` with a stub that hands TLS to the network driver. gosym builds native programs against
+Go's real `crypto/tls` instead: a private TinyGo root (`~/.cache/gosym/tinygoroot-*`, symlinks to TinyGo's) whose
+`src/crypto/tls` is the package from TinyGo's GOROOT (Go 1.25.14), with one file replaced: `runtime/tls-cache.go`
+(the certificate cache needs `sync.Map.CompareAndSwap`, which TinyGo lacks; now each connection parses its own
+certificates). `crypto/x509` and the primitives are the standard ones already. `net/http` HTTPS then works too.
+
+- Roots: Go's Linux default, `/etc/ssl/certs/ca-certificates.crt`; Open C maps it to `C:\etc\ssl\certs\` on the phone.
+  Copy a bundle there (for example the PC's, which holds Mozilla's roots).
+- TLS 1.3 picks ChaCha20-Poly1305 (no AES hardware), which suits the ARM11.
+- Verified in qembian 2026-12-14 (`examples/gotls`): TLS 1.3 and 1.2 handshakes with verification against OpenSSL test
+  servers, and `http.Get("https://example.com/")` = 200 OK. In-memory test (client + server in one program): TLS 1.3
+  handshake 168 ms, TLS 1.2 29 to 39 ms, ChaCha20-Poly1305 16 to 28 MB/s, AES-128-GCM 6.5 MB/s (QEMU, not the phone).
+- Size: a program with `crypto/tls` or `net/http` is about 1 MB.
+
+## Speed
+
+Benchmark (sha256 of 32 MB, 1 M map updates, sort of 1 M ints, explicit GC), ms, in qembian. QEMU's TCG is not the
+real CPU; it exaggerates memory-heavy code, so use the ratios with care. On x86 the wasm route was 1.5 to 2.5x
+slower than native TinyGo.
+
+| | tinygo-native | tinygo (wasm) | go (wasm) |
+|---|---|---|---|
+| fib(30) | 21 | 32 | 454 |
+| sha256 32 MB | 376 | 1305 | 14777 |
+| map 1 M | 586 | 4901 | 3055 |
+| sort 1 M | 218 | 25470 | 3844 |
+| runtime.GC | 15 | 25598 | 79 |
+
+wasm numbers are after the aligned-access fix in `runtime/symbian-wasm.h` (before it: tinygo wasm sha256 10621 ms,
+go wasm sha256 34856 ms and sort 7554 ms;
+every wasm memory access was a call to Open C's `memcpy`). TinyGo on wasm has a very slow GC and sort here;
+the full Go runtime on wasm does not (79 ms GC), so that part is specific to TinyGo's wasm runtime (not analysed).
+
+## Debugging (native backend, qembian)
+
+Delve cannot work (it needs Linux `ptrace` and Go's full runtime) and TinyGo's `runtime/pprof` is a stub. Instead,
+gdb through qembian's debugger (`sydb dbg`, qembian `docs/sydb.md` "Debugger"), with TinyGo's debug information:
+
+```
+./gosym debug examples/golib --break main.check     # build with debug info, start, attach, run to the breakpoint
+./gosym dbg examples/golib -- bt                    # then: bt, eval ok, eval "'main.failed'", next, step, finish
+./gosym dbg examples/golib -- continue --wait 30
+./gosym dbg examples/golib -- detach                # the phone runs on; the program finishes normally
+```
+
+How it works:
+
+- `debug = true` (or `--debug`): TinyGo keeps its DWARF and uses `-opt=1` instead of `-opt=2`. symdev links with
+  `--strip-debug`, so the ld wrapper links a second time without it into `build/NAME.debug.elf`: the same inputs,
+  so the same addresses as the EXE (checked: identical `.text`). The EXE itself has no debug information.
+- `gosym debug` starts the program with `gosym:debugwait`: before Go starts, the worker waits (up to 120 s) for P&S
+  key 0xD0 of its own category to become 1. gosym attaches gdb (this stops the whole phone), loads the debug ELF at
+  the load address from the `SYBCODE` line (`sydb dbg symbols`), sets the breakpoints (hardware, for the program's
+  thread only), resumes the phone, sets the key through the agent and waits for the first stop.
+- The release goes through P&S because gdb cannot write the program's memory: under the multiple memory model gdb sees
+  the address space of whichever process was running when the phone stopped.
+
+- After `sydb dbg symbols` (which places `.text`, `.data`, `.bss`), gosym loads the ELF again with every allocated
+  section, so that `.rodata` (TinyGo's type descriptors) is at its run address too.
+
+What you see: Go function names, source lines (also inlined functions), arguments and locals, the C/C++ glue and the
+runtime.
+
+### Goroutines and Go values (gdb/gosym.py, loaded by gosym debug)
+
+```
+./gosym dbg examples/golib -- cmd 'info goroutines'
+*   1  running   main.server$1 main.go:78
+    2  sleeping  main.testIPC$1 main.go:119
+    3  waiting   main.server main.go:60
+    4  runnable  (*gosym/symbian/ipc.Server).pump ipc.go:86
+    5  sleeping  (*gosym/symbian/ipc.Pending).Wait ipc.go:229 (main goroutine)
+./gosym dbg examples/golib -- cmd 'goroutine 5 bt'
+goroutine 5 (sleeping):
+#0  (*internal/task.state).pause at task_stack_arm.go:54
+...
+#5  (*gosym/symbian/ipc.Session).Call at ipc.go:250
+#6  main.testIPC at main.go:123
+#7  main.main at main.go:155
+```
+
+- `info goroutines`: every live goroutine with its state (running, runnable, sleeping, waiting: on a channel, a
+  mutex, I/O) and the first frame outside the runtime. `goroutine N bt`: its backtrace.
+- The list: TinyGo keeps none, so gosym adds one to TinyGo in its private root (`runtime/tinygo-patches.sh`:
+  `internal/task.allTasks`, linked in `task.start`, unlinked in `taskExit`).
+- A parked goroutine stopped in `tinygo_swapTask` (`push {r4-r11, lr}`, sp into `task.state.sp`). The script makes
+  a frame there with `select-frame view` and a gdb Python unwinder gives that frame's caller: r4-r11 and lr from the
+  goroutine's stack. Nothing is written to the phone's registers. (Writing them was the first attempt: setting r11,
+  the frame pointer, made gdb hang for minutes.)
+- Walks stop at `tinygo_startTask` (gdb can hang unwinding past it), at code without debug info, when a frame
+  repeats, after 32 frames, and after the same function and line three times: a function that never returns (an
+  endless loop such as `ipc.Server.pump`) need not save its return address, and gdb then unwinds into garbage.
+- Value printers: strings as `"text"`, slices as `[]T len N cap M = {...}` (first 64 elements), interfaces as
+  `(*errors.errorString) 0x...` (dynamic type from the type descriptor symbol), maps as `map N entries (key K bytes,
+  value V bytes)` (TinyGo's DWARF has no key/value types for maps).
+- `go-global 'pkg.name'`: LLVM splits some globals into parts (`name.0`, `name.1`, ...); gdb places such globals
+  with the code offset instead of the data offset (`Cannot access memory at address 0x79...`). `go-global` rebuilds
+  the value from the parts, which have correctly placed symbols: `go-global 'os.ErrNotExist'`.
+- Trace (when a command is slow): `cmd "python _TRACE = '/tmp/trace.log'"`, then the step log is in that file.
+
+Limits:
+
+- gdb shows the goroutine that runs at the stop; other goroutines through `info goroutines` / `goroutine N bt`
+  (backtraces, no locals of other goroutines).
+- Package variables need their full name in quotes: `eval "'main.failed'"`. Some locals are optimised away.
+- `sydb dbg cmd` runs one line: a command with a newline leaves gdb waiting for more input (it then times out and
+  must be restarted: stop only this session's gdb process).
+- A stop freezes the whole phone; time-outs in other programs (and in this one) can fire after `continue`.
+- qembian only: the real phone has no debug access we can use.
+
+Verified 2026-12-14 with `examples/golib`: breakpoint hit in thread `golib::gosym`, backtrace `main.check` <-
+`main.testProperty` (main.go:28) <- `main.main` (main.go:154) <- the scheduler <- `tinygo_startTask`; `eval ok` =
+true, `eval name` = `{ptr = ... "own category", len = 12}`, `finish` back to main.go:29, `detach`, program finished
+with 0 failed.
+
+## Limits
+
+- The worker thread has 80 KB of stack (the kernel maximum). wasm2c stops a program at call depth 200 with
+  `gosym: trap: ...` on stderr (`runtime/symbian-wasm.h`). Go keeps goroutine stacks in its heap, so this
+  matters mostly for TinyGo.
+- In qembian the console text shows as broken glyphs (the layout is correct). Not checked on the real phone.
+- Not tested on the real 5800 yet.
+- symdev ignores `EPOCSTACKSIZE`, `EPOCHEAPSIZE`, `STATICLIBRARY` and `ALWAYS_BUILD_AS_ARM`; gosym works
+  around each one (worker thread, own `E32Main`, `#pragma GCC target("arm")`).
+
+## How it works (files)
+
+| File | Role |
+|---|---|
+| `gosym` | The CLI (bash) |
+| `runtime/wasi.c` | All WASI preview 1 functions and the `symbian` import module; also the PC `main` |
+| `runtime/e32glue.cpp` | `E32Main`, worker thread, console, debug log, clocks, sleep, random, arguments |
+| `runtime/gosym-host.h` | The platform functions between the two files above |
+| `runtime/symbian-wasm.h` | wasm2c runtime settings for Symbian (setjmp, call depth, inline aligned memory access) |
+| `runtime/native.c` | Native backend: Linux system calls on Open C, libc calls of TinyGo's runtime, GC roots, `gosym_run` |
+| `runtime/native_svc.S` | Native backend: the target of the rewritten `svc #0` (saves registers, calls `gosym_linux_syscall`) |
+| `runtime/net.cpp` | Native backend: networking (RConnection, RSocket, RHostResolver) for the netdev in `go/symbian/net_native.go` |
+| `runtime/symrt.cpp` | Native backend: generic services for the Go packages: asynchronous requests, Publish & Subscribe, IPC server (helper thread) and client, process start |
+| `go/symbian/internal/sys/` | The one cgo package over `symrt.cpp` (and its weak stand-ins); `property`, `ipc`, `metrics` are pure Go on it |
+| `runtime/tls-cache.go` | Native backend: replaces `crypto/tls/cache.go` in the private TinyGo root (Go's real `crypto/tls`) |
+| `runtime/tinygo-patches.sh` | Native backend: the changes to TinyGo in the private root: Go's real `crypto/tls`, the list of all goroutines (`internal/task.allTasks`) |
+| `gdb/gosym.py` | gdb extension: `info goroutines`, `goroutine N bt`, `go-global`, Go value printers (loaded by `gosym debug`) |
+| `runtime/alloca.h` | Open C has no `alloca.h` |
+| `runtime/ld-bigtext.sh` | `ld` wrapper: `.data` at 0x1000000 instead of 0x400000 (full Go has ~8 MB of code); adds `GOSYM_EXTRA_OBJS` and `GOSYM_LDFLAGS` |
+| `runtime/cc-cache.sh` | Compiler wrapper (`SYMDEV_GXX`): caches objects by flags + preprocessed source, because symdev recompiles everything on every build |
+| `go/symbian/` | The Go package |
+| `template/` | Files for `gosym new` |
+
+Generated per project in `DIR/build/gosym/`: `app.wasm`, `w2c/` (wasm2c output), `native/` (IR, `app.o`, assembly
+objects), `sym/` (the symdev
+project: `symdev.toml`, `group/NAME.mmp`, `src/`, `inc/`), `host/`, `objcache/` (the 30 most recently used
+objects). gosym copies a file into `sym/` only when its content changes, and skips wasm2c when `app.wasm`
+did not change.
+
+Example projects: `examples/`.
