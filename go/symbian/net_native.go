@@ -135,6 +135,9 @@ func NetUp() (int, error) {
 	return r, nil
 }
 
+// txHandle selects a socket's send operation (net.cpp GS_TX): sends and receives run independently.
+const txHandle = 0x10000
+
 // wait polls handle h until its operation ends or the deadline passes.
 func wait(h int, deadline time.Time) (int, error) {
 	for {
@@ -293,7 +296,7 @@ func (netdev) Send(fd int, buf []byte, flags int, deadline time.Time) (int, erro
 			n = sendChunk
 		}
 		r := int(C.gs_sock_send(C.int(fd), unsafe.Pointer(&buf[total]), C.int(n)))
-		sent, err := run("send", fd, r, deadline)
+		sent, err := run("send", fd|txHandle, r, deadline)
 		if err != nil {
 			return total, err
 		}

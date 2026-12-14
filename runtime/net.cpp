@@ -6,7 +6,9 @@
 //
 // Operations are asynchronous: Go starts one (it returns GS_PENDING), then calls gs_net_poll(h, ms) until it
 // completes, and yields to other goroutines between polls. gs_net_poll waits at most ms for the completion.
-// Handles: GS_H_CONN (the connection), GS_H_DNS (the resolver), 0..KMaxSocks-1 (sockets).
+// Handles: GS_H_CONN (the connection), GS_H_DNS (the resolver), 0..KMaxSocks-1 (sockets: receive, connect, accept),
+// socket | GS_TX (the socket's send). Send and receive are separate operations, so one goroutine can send while
+// another waits in a receive (Go's net/http does: a read loop and a write loop per connection).
 // Results: >= 0 success, < 0 a Symbian error code (KErrNotFound -1, KErrCancel -3, KErrEof -25,
 // KErrCouldNotConnect -34, KErrTimedOut -33, KErrDisconnected -36, ...), GS_PENDING while running.
 #include <e32base.h>
@@ -19,6 +21,7 @@ const TInt GS_PENDING = -1000000;
 const TInt GS_H_CONN = -1;
 const TInt GS_H_DNS = -2;
 const TInt KMaxSocks = 32;
+const TInt GS_TX = 0x10000;
 const TInt KRecvBuf = 4096;
 const TInt KSendBuf = 8192;
 
@@ -35,11 +38,13 @@ struct TOp {
 struct TSock {
   TSock() : iOpen(EFalse), iStream(EFalse), iRecvLen(0), iAccepted(-1) {
     iOp.iKind = EOpNone; iOp.iPending = EFalse; iOp.iConsumed = EFalse; iOp.iResult = 0;
+    iTx.iKind = EOpNone; iTx.iPending = EFalse; iTx.iConsumed = EFalse; iTx.iResult = 0;
   }
   TBool iOpen;
   TBool iStream;
   RSocket iSock;
-  TOp iOp;
+  TOp iOp;             // receive, connect, accept
+  TOp iTx;             // send
   TSockXfrLength iXfr;
   TBuf8<KRecvBuf> iRecv;
   TInt iRecvLen;       // bytes in iRecv not yet taken
@@ -64,6 +69,8 @@ static TOp* OpFor(TInt h) {
   if (h == GS_H_CONN) return &gConnOp;
   if (h == GS_H_DNS) return &gDnsOp;
   if (h >= 0 && h < KMaxSocks && gSocks[h]) return &gSocks[h]->iOp;
+  TInt s = h & ~GS_TX;
+  if ((h & GS_TX) && s >= 0 && s < KMaxSocks && gSocks[s]) return &gSocks[s]->iTx;
   return NULL;
 }
 static void Begin(TOp& aOp, TOpKind aKind) { aOp.iKind = aKind; aOp.iPending = ETrue; aOp.iConsumed = EFalse; }
@@ -118,7 +125,7 @@ static TInt Finish(TInt aH, TOp& aOp) {
       { TSock* s = gSocks[aH]; s->iRecvLen = s->iRecv.Length(); return s->iRecvLen; }
     case EOpSend:
       if (err != KErrNone) return err;
-      return gSocks[aH]->iSend.Length();
+      return gSocks[aH & ~GS_TX]->iSend.Length();
     case EOpAccept:
       if (err != KErrNone) {
         TSock* n = gSocks[gSocks[aH]->iAccepted];
@@ -147,7 +154,16 @@ void gs_net_cancel(int h) {
   if (!op || !op->iPending) return;
   if (h == GS_H_CONN) gConn.Close();                // cancels Start
   else if (h == GS_H_DNS) gDns.Cancel();
-  else gSocks[h]->iSock.CancelAll();
+  else {
+    RSocket& so = gSocks[h & ~GS_TX]->iSock;
+    switch (op->iKind) {                            // only this direction: the other one may still run
+      case EOpSend: so.CancelSend(); break;
+      case EOpRecv: so.CancelRecv(); break;
+      case EOpConnect: so.CancelConnect(); break;
+      case EOpAccept: so.CancelAccept(); break;
+      default: so.CancelAll();
+    }
+  }
   Wait(*op, 0x7fffffff / 1000);
   op->iPending = EFalse; op->iResult = KErrCancel;
 }
@@ -250,13 +266,14 @@ int gs_sock_remote(int h, unsigned* aIp, int* aPort) {
   *aIp = a.Address(); *aPort = (int)a.Port();
   return KErrNone;
 }
-// Send up to KSendBuf bytes (copied). Poll returns the number of bytes sent.
+// Send up to KSendBuf bytes (copied). Poll h | GS_TX; it returns the number of bytes sent.
 int gs_sock_send(int h, const void* aBuf, int aLen) {
   if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
   TSock* s = gSocks[h];
   s->iSend.Copy(TPtrC8((const TUint8*)aBuf, Min(aLen, KSendBuf)));
-  Begin(s->iOp, EOpSend);
-  s->iSock.Send(s->iSend, 0, s->iOp.iStatus);
+  if (s->iTx.iPending) return KErrInUse;            // one send at a time per socket
+  Begin(s->iTx, EOpSend);
+  s->iSock.Send(s->iSend, 0, s->iTx.iStatus);
   return GS_PENDING;
 }
 // Receive up to KRecvBuf bytes. Poll returns the length (0 = end of stream); gs_sock_take copies it out.
@@ -264,6 +281,7 @@ int gs_sock_recv(int h, int aMax) {
   if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
   TSock* s = gSocks[h];
   if (s->iRecvLen > 0) return s->iRecvLen;          // data from an earlier receive is still there
+  if (s->iOp.iPending) return KErrInUse;             // one receive at a time per socket
   s->iRecv.SetMax();
   s->iRecv.SetLength(Min(Max(aMax, 1), KRecvBuf));
   Begin(s->iOp, EOpRecv);
@@ -283,6 +301,7 @@ int gs_sock_take(int h, void* aDst, int aMax) {
 int gs_sock_close(int h) {
   if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
   TSock* s = gSocks[h];
+  if (s->iTx.iPending) gs_net_cancel(h | GS_TX);
   if (s->iOp.iPending) gs_net_cancel(h);
   s->iSock.Close();
   delete s; gSocks[h] = NULL;

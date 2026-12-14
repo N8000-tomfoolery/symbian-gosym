@@ -194,7 +194,9 @@ TinyGo's `net` package does not use system calls: it sends every socket operatio
 - One `RConnection` for the process, started at the first network use (or `symbian.NetUp()`): with the IAP from
   `symbian.SetIAP(id)` or `iap` in `gosym.toml` without a query (`ECommDbDialogPrefDoNotPrompt`), or, with 0, the
   phone's access point query (`ECommDbDialogPrefPrompt`). `symbian.IAP()` gives the IAP that was used.
-- `RSocket` (TCP, UDP) and `RHostResolver` on that connection. IPv4 only. Up to 32 sockets.
+- `RSocket` (TCP, UDP) and `RHostResolver` on that connection. IPv4 only. Up to 32 sockets. Send and receive are
+  separate operations per socket: one goroutine can send while another waits in a receive (Go's real `net/http`
+  does this; with one shared operation the socket server panicked the program with `ESock_client 3`).
 - Asynchronous: Go starts a request and polls it (`gs_net_poll`, at most 10 ms per poll) and yields to other
   goroutines in between, so a slow socket or the access point query does not stop the program. Read and write
   deadlines cancel the request.
