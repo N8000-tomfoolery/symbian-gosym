@@ -145,7 +145,9 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 Waiting (an IPC call, a property change) never blocks the program: the packages poll the request and let other
 goroutines run in between (`internal/sys.Await`: yield, then sleeps of 1 to 20 ms). An IPC server runs in a helper
 thread of the runtime (`CServer2` with its own active scheduler) that only queues messages; Go reads, writes and
-completes them. Tested by `examples/golib` (18 checks, qembian 2026-12-14). A TLS service (Go's `crypto/tls` behind Symbian IPC)
+completes them. When a client closes its session or dies, the runtime cancels the session's outstanding messages
+(`KErrCancel`) before the kernel invalidates them; calls on such a `Message` afterwards return `KErrBadHandle`
+(before this fix: a KERN-EXEC 44 panic of the server). Tested by `examples/golib` (18 checks, qembian 2026-12-14). A TLS service (Go's `crypto/tls` behind Symbian IPC)
 has been written as a pure-Go server with these packages.
 
 Metrics layout (the program's own category, readable by any process): key 1, 2, ... one integer per metric in

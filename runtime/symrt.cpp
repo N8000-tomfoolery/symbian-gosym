@@ -154,7 +154,19 @@ static TBool gLockMade = EFalse;
 static TSrvQueue gSrv[KMaxServers];
 static RMessage2 gMsg[KMaxSlots];
 static TBool gMsgUsed[KMaxSlots];
+static TInt gMsgSes[KMaxSlots];   // the session that sent the message in this slot
+static TInt gMsgGen[KMaxSlots];   // bumped each time the slot is taken or freed
 static TInt gNextSession = 1;
+
+// A message handle for Go is (generation << 8) | slot (KMaxSlots is 256): a handle of a freed or reused slot no
+// longer matches, so a stale Message can never touch another request. Callers hold gLock.
+static TInt HandleOf(TInt aSlot) { return ((gMsgGen[aSlot] & 0x7FFFFF) << 8) | aSlot; }
+static TInt SlotOf(TInt aHandle) {
+  TInt s = aHandle & 0xFF;
+  if (aHandle < 0 || s >= KMaxSlots || !gMsgUsed[s] || (aHandle >> 8) != (gMsgGen[s] & 0x7FFFFF)) return -1;
+  return s;
+}
+static void FreeSlot(TInt aSlot) { gMsgUsed[aSlot] = EFalse; gMsgGen[aSlot]++; }
 
 static void Push(TInt aSrv, TInt aSession, TInt aFn, TInt aSlot) {
   gLock.Wait();
@@ -170,15 +182,26 @@ static void Push(TInt aSrv, TInt aSession, TInt aFn, TInt aSlot) {
 class CGsSession : public CSession2 {
 public:
   CGsSession(TInt aSrv, TInt aId) : iSrv(aSrv), iId(aId) {}
-  ~CGsSession() { Push(iSrv, iId, KEvDisconnect, -1); }
+  // The session ends (client closed it or died). Its messages are valid only until the framework completes the
+  // disconnect, right after this destructor: complete them now (KErrCancel) and free their slots. Go learns of
+  // the disconnect later; its calls on these messages then fail with KErrBadHandle instead of a KERN-EXEC 44
+  // panic (EBadMessageHandle) of the server process.
+  ~CGsSession() {
+    gLock.Wait();
+    for (TInt s = 0; s < KMaxSlots; s++)
+      if (gMsgUsed[s] && gMsgSes[s] == iId) { gMsg[s].Complete(KErrCancel); FreeSlot(s); }
+    gLock.Signal();
+    Push(iSrv, iId, KEvDisconnect, -1);
+  }
   void ServiceL(const RMessage2& aMsg) {
     gLock.Wait();
     TInt s = 0;
     while (s < KMaxSlots && gMsgUsed[s]) s++;
     if (s == KMaxSlots) { gLock.Signal(); aMsg.Complete(KErrServerBusy); return; }
-    gMsg[s] = aMsg; gMsgUsed[s] = ETrue;
+    gMsg[s] = aMsg; gMsgUsed[s] = ETrue; gMsgSes[s] = iId; gMsgGen[s]++;
+    TInt h = HandleOf(s);
     gLock.Signal();
-    Push(iSrv, iId, aMsg.Function(), s);
+    Push(iSrv, iId, aMsg.Function(), h);
   }
 private:
   TInt iSrv, iId;
@@ -234,7 +257,7 @@ int gs_srv_start(const char* name, int len) {
   return id;
 }
 // Next event of server id: returns 1 with the session, function (-1 connect, -2 disconnect, else the message
-// function) and message slot (-1 for connect/disconnect); 0 when none is queued.
+// function) and message handle (-1 for connect/disconnect); 0 when none is queued.
 int gs_srv_next(int id, int* session, int* fn, int* slot) {
   if (id < 0 || id >= KMaxServers || !gSrv[id].iUsed) return KErrBadHandle;
   gLock.Wait();
@@ -247,37 +270,46 @@ int gs_srv_next(int id, int* session, int* fn, int* slot) {
   return 1;
 }
 
-static TBool SlotOk(int s) { return s >= 0 && s < KMaxSlots && gMsgUsed[s]; }
-int gs_msg_int(int s, int i) {
-  if (!SlotOk(s)) return 0;
-  switch (i) { case 0: return gMsg[s].Int0(); case 1: return gMsg[s].Int1(); case 2: return gMsg[s].Int2(); default: return gMsg[s].Int3(); }
+// Message calls take a handle from gs_srv_next. Each runs under gLock, so a disconnect (which frees the session's
+// slots under the same lock) cannot invalidate the message in the middle of a call.
+#define MSG_BEGIN(h, bad) gLock.Wait(); TInt s = SlotOf(h); if (s < 0) { gLock.Signal(); return bad; }
+#define MSG_END(v) { TInt v_ = (v); gLock.Signal(); return v_; }
+int gs_msg_int(int h, int i) {
+  MSG_BEGIN(h, 0)
+  TInt v;
+  switch (i) { case 0: v = gMsg[s].Int0(); break; case 1: v = gMsg[s].Int1(); break;
+               case 2: v = gMsg[s].Int2(); break; default: v = gMsg[s].Int3(); }
+  MSG_END(v)
 }
-int gs_msg_deslen(int s, int i) { return SlotOk(s) ? gMsg[s].GetDesLength(i) : KErrBadHandle; }
-int gs_msg_desmax(int s, int i) { return SlotOk(s) ? gMsg[s].GetDesMaxLength(i) : KErrBadHandle; }
-int gs_msg_read(int s, int i, void* buf, int max, int off) {
-  if (!SlotOk(s)) return KErrBadHandle;
+int gs_msg_deslen(int h, int i) { MSG_BEGIN(h, KErrBadHandle) MSG_END(gMsg[s].GetDesLength(i)) }
+int gs_msg_desmax(int h, int i) { MSG_BEGIN(h, KErrBadHandle) MSG_END(gMsg[s].GetDesMaxLength(i)) }
+int gs_msg_read(int h, int i, void* buf, int max, int off) {
+  MSG_BEGIN(h, KErrBadHandle)
   TPtr8 p((TUint8*)buf, max);
   TInt r = gMsg[s].Read(i, p, off);
-  return r == KErrNone ? p.Length() : r;
+  MSG_END(r == KErrNone ? p.Length() : r)
 }
-int gs_msg_write(int s, int i, const void* buf, int len, int off) {
-  return SlotOk(s) ? gMsg[s].Write(i, TPtrC8((const TUint8*)buf, len), off) : KErrBadHandle;
+int gs_msg_write(int h, int i, const void* buf, int len, int off) {
+  MSG_BEGIN(h, KErrBadHandle) MSG_END(gMsg[s].Write(i, TPtrC8((const TUint8*)buf, len), off))
 }
-int gs_msg_write_int(int s, int i, int v) {
-  if (!SlotOk(s)) return KErrBadHandle;
+int gs_msg_write_int(int h, int i, int v) {
+  MSG_BEGIN(h, KErrBadHandle)
   TPckgBuf<TInt> p(v);
-  return gMsg[s].Write(i, p);
+  MSG_END(gMsg[s].Write(i, p))
 }
-unsigned gs_msg_client_sid(int s) { return SlotOk(s) ? gMsg[s].SecureId().iId : 0; }
-int gs_msg_has_cap(int s, int cap) { return SlotOk(s) ? gMsg[s].HasCapability((TCapability)cap) : 0; }
-void gs_msg_complete(int s, int code) {
-  if (!SlotOk(s)) return;
-  gLock.Wait(); RMessage2 m = gMsg[s]; gMsgUsed[s] = EFalse; gLock.Signal();
-  m.Complete(code);
+unsigned gs_msg_client_sid(int h) { MSG_BEGIN(h, 0) MSG_END((TInt)gMsg[s].SecureId().iId) }
+int gs_msg_has_cap(int h, int cap) { MSG_BEGIN(h, 0) MSG_END(gMsg[s].HasCapability((TCapability)cap) ? 1 : 0) }
+void gs_msg_complete(int h, int code) {
+  gLock.Wait();
+  TInt s = SlotOf(h);
+  if (s >= 0) { gMsg[s].Complete(code); FreeSlot(s); }
+  gLock.Signal();
 }
-void gs_msg_drop(int s) {
-  if (s < 0 || s >= KMaxSlots) return;
-  gLock.Wait(); gMsgUsed[s] = EFalse; gLock.Signal();
+void gs_msg_drop(int h) {
+  gLock.Wait();
+  TInt s = SlotOf(h);
+  if (s >= 0) FreeSlot(s);
+  gLock.Signal();
 }
 
 }  // extern "C"
