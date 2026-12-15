@@ -34,3 +34,6 @@ interface"). `gosym run` does not work for an app (`ui = true`; README "User int
 Verified in qembian (2026-12-15, with a test program that publishes metrics): overview with both programs, highlight
 kept across refreshes, details by key, Back, the menu (sorting changes the offered items), "Ended" after the other
 program was killed, Exit. Not tested on the real 5800.
+
+On the S24 app (2026-12-15, installed with `sydb sis install` through the shared `sydb-s24` session): starts from
+`sydb launch`, overview and details work; the S24's hosted kernel does not count CPU time either.
