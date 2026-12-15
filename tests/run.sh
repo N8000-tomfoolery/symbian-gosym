@@ -5,7 +5,7 @@
 #   tests/run.sh [SUITE...]      default: all suites, in this order
 #
 #   lint      bash -n and shellcheck (errors only) of the scripts; gofmt of all Go files
-#   unit      go vet and go test of the Go packages (desktop build: the stand-ins); go vet of every project
+#   unit      go vet and go test of the Go packages (desktop build: the stand-ins), go vet for wasip1; go vet of every project
 #   arm       the packages' tests again as TinyGo binaries for 32-bit ARM under qemu-arm (gosym test --arm)
 #   compile   gosym compile of every project: TinyGo with gosym's patches to an ARM object (native), or wasm2c
 #   host      the wasm backend end to end on the PC: examples/gowasm through wasm2c and gcc, run
@@ -42,6 +42,7 @@ lint() {
 unit() {
   local d bad=0
   (cd go/symbian && "$GO" vet ./... && "$GO" test ./...) || bad=1
+  (cd go/symbian && GOOS=wasip1 GOARCH=wasm "$GO" vet ./...) || { echo "go vet failed for wasip1 (the wasm backends)"; bad=1; }
   for d in $PROJECTS tests/gcstack; do
     # -composites=false: small value types such as ui.Row{"title", "detail"} are fine unkeyed in programs
     (cd "$d" && "$GO" vet -composites=false ./...) || { echo "go vet failed in $d"; bad=1; }

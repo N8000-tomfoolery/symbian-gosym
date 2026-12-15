@@ -1,4 +1,4 @@
-//go:build !gosym_native
+//go:build !gosym_native && !wasip1
 
 package symbian
 
