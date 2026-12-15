@@ -40,3 +40,6 @@ func SesClose(h int)                          {}
 func SesCall(h, fn int, args *[4]Arg) int     { return notSupported }
 func ProcStart(exe, args string) int          { return notSupported }
 func ProcRendezvous(err int)                  {}
+func ProcRecSize() int                        { return 0 }
+func ProcList(buf []byte, max int) int        { return notSupported }
+func OwnPID() uint32                          { return 0 }

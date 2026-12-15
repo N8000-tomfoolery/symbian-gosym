@@ -1,0 +1,8 @@
+# gosym project file (../../README.md): gotop, the list of running gosym programs on the phone.
+name = "gotop"
+uid3 = "0xe5800a9a"
+compiler = "tinygo-native"
+capabilities = []
+console = true
+heap_mb = 8
+version = "1.0.0"

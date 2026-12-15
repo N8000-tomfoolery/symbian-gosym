@@ -34,3 +34,6 @@ W void gs_ses_close(int h) { (void)h; }
 W int gs_ses_call(int h, int f, const int *k, const int *v, const unsigned *p, const int *l) { (void)h; (void)f; (void)k; (void)v; (void)p; (void)l; return -5; }
 W int gs_proc_start(const char *e, int el, const char *a, int al) { (void)e; (void)el; (void)a; (void)al; return -5; }
 W void gs_proc_rendezvous(int e) { (void)e; }
+W int gs_proc_rec_size(void) { return 0; }
+W int gs_proc_list(void *b, int m) { (void)b; (void)m; return -5; }
+W unsigned gs_own_pid(void) { return 0; }

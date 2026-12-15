@@ -388,3 +388,70 @@ int gs_proc_start(const char* exe, int elen, const char* args, int alen) {
 void gs_proc_rendezvous(int err) { RProcess::Rendezvous(err); }
 
 }  // extern "C"
+
+// ---- other gosym programs (gosym/symbian/proc) ----
+
+// One record per gosym program: every gosym EXE runs Go in a thread named "gosym" (e32glue.cpp), so
+// TFindThread("*::gosym") finds them all, with or without gosym/symbian/metrics. Fixed layout (Go reads it):
+struct TGsProcRec {
+  TUint32 iPid, iSid, iTid;
+  TInt32 iThreads;          // threads of the process
+  TInt32 iPriority;         // process priority (TProcessPriority)
+  TInt32 iThreadPriority;   // the gosym thread's priority (TThreadPriority)
+  TInt64 iCpuUs;            // CPU time of the gosym thread, -1 when the kernel does not count it
+  TUint32 iCode, iData;     // code size, initialised + uninitialised data size (RProcess::GetMemoryInfo)
+  TInt32 iNameLen;
+  TUint8 iName[84];         // process full name, for example "golib[e5800a96]0001" (UTF-8 is ASCII here)
+};
+
+extern "C" {
+
+int gs_proc_rec_size(void) { return sizeof(TGsProcRec); }
+unsigned gs_own_pid(void) { return (TUint32)RProcess().Id(); }
+
+// Fill buf (max records) with the gosym programs. Returns the number found (may be more than max).
+int gs_proc_list(void* buf, int max) {
+  TGsProcRec* out = (TGsProcRec*)buf;
+  TInt n = 0;
+  TFullName tn;
+  TFindThread ft(_L("*::gosym"));
+  while (ft.Next(tn) == KErrNone) {
+    if (n < max) {
+      TGsProcRec& r = out[n];
+      Mem::FillZ(&r, sizeof r);
+      r.iCpuUs = -1;
+      RThread t;
+      if (t.Open(ft) == KErrNone) {
+        r.iTid = (TUint32)t.Id();
+        r.iThreadPriority = t.Priority();
+        TTimeIntervalMicroSeconds cpu;
+        if (t.GetCpuTime(cpu) == KErrNone) r.iCpuUs = cpu.Int64();
+        RProcess p;
+        if (t.Process(p) == KErrNone) {
+          r.iPid = (TUint32)p.Id();
+          r.iSid = p.SecureId().iId;
+          r.iPriority = p.Priority();
+          TModuleMemoryInfo mi;
+          if (p.GetMemoryInfo(mi) == KErrNone) {
+            r.iCode = mi.iCodeSize;
+            r.iData = mi.iInitialisedDataSize + mi.iUninitialisedDataSize;
+          }
+          TFullName pn = p.FullName();
+          TPtr8 name(r.iName, sizeof r.iName);
+          name.Copy(pn.Left(sizeof r.iName));
+          r.iNameLen = name.Length();
+          pn.Append(_L("::*"));
+          TFindThread all(pn);
+          TFullName x;
+          while (all.Next(x) == KErrNone) r.iThreads++;
+          p.Close();
+        }
+        t.Close();
+      }
+    }
+    n++;
+  }
+  return n;
+}
+
+}  // extern "C"

@@ -86,6 +86,7 @@ extern "C" void gs_out(int fd, const unsigned char* p, unsigned n) {
   TLine& l = gLine[fd];
   for (unsigned i = 0; i < n; i++) {
     if (p[i] == '\n') { Emit(fd, l.iBuf, l.iLen, ETrue); l.iLen = 0; continue; }
+    if (p[i] == '\f') { Flush(fd); if (gCons) gCons->ClearScreen(); continue; }   // form feed: clear the console
     if (l.iLen == (TInt)sizeof l.iBuf) Flush(fd);
     l.iBuf[l.iLen++] = p[i];
   }

@@ -60,6 +60,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
 `examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3).
+Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
 
@@ -132,6 +133,7 @@ d607dec"`). gosym sets them at link time (native backend, programs that import `
 | `crypto/tls`, HTTPS | native: yes, Go's own TLS 1.3 and 1.2 (section "TLS"). Roots: `C:\etc\ssl\certs\ca-certificates.crt` |
 | HTTP/2, connection reuse | native with `nethttp = "go"` (section "HTTP/2") |
 | HTTP/3 (QUIC) | native with `nethttp = "go"` and quic-go (section "UDP and HTTP/3") |
+| Console control | A form feed (`\f`) in the output clears the console (`CConsoleBase::ClearScreen`). No key input (`os.Stdin` is end of file) |
 | Directory listing | Not yet |
 | `os.Stdin` | End of file |
 
@@ -148,6 +150,7 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 | `gosym/symbian/ipc` | Client/server IPC. Server: `Serve(name)`, `Events()` (Opened, Request, Closed), `Message` with `Int`, `Read`, `Write`, `WriteInt`, `MaxLen`, `ClientSID`, `HasCapability`, `Complete` (now or later). Client: `Connect`/`Dial` (starts the server EXE), `Call`/`Start`+`Wait` with `Int`, `In`, `Out` arguments. `Rendezvous` for servers started on demand |
 | `gosym/symbian/metrics` | expvar-like numbers in P&S: `Counter(name)` with `Add`/`Set`, `Start(interval)`, `Publish`. The runtime's numbers (uptime, heap, allocations) are always included |
 | `gosym/symbian/metrics/auto` | `import _ "gosym/symbian/metrics/auto"`: publish the runtime numbers every 2 s, no code |
+| `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability |
 
 Waiting (an IPC call, a property change) never blocks the program: the packages poll the request and let other
 goroutines run in between (`internal/sys.Await`: yield, then sleeps of 1 to 20 ms). An IPC server runs in a helper
@@ -159,8 +162,9 @@ has been written as a pure-Go server with these packages.
 
 Metrics layout (the program's own category, readable by any process): key 1, 2, ... one integer per metric in
 registration order (runtime first: `uptime_s`, `heap_alloc`, `heap_sys`, `total_alloc`, `mallocs`, `frees`,
-`live_objects`), key 0xFF the number of JSON chunks, keys 0x100.. the JSON `{"name": value, ...}` in chunks of 250
-bytes. On the PC: `gosym metrics DIR [--session S] [--every SEC]`; on the phone: any Publish & Subscribe viewer.
+`live_objects`, `goroutines`), key 0xFF the number of JSON chunks, keys 0x100.. the JSON `{"name": value, ...}` in chunks of 250
+bytes. On the PC: `gosym metrics DIR [--session S] [--every SEC]`; on the phone: `tools/gotop`, or any Publish & Subscribe
+viewer. From Go: `metrics.Read(sid)` (another program's metrics; `proc.List` gives the SIDs).
 
 At the end of the program the console shows `[exit N] Press a key` and waits. `gosym run` passes the token
 `gosym:nowait` on the command line to skip the wait.

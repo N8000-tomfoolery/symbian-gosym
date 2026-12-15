@@ -36,6 +36,9 @@ void gs_ses_close(int h);
 int gs_ses_call(int h, int fn, const int *kind, const int *val, const unsigned *ptr, const int *len);
 int gs_proc_start(const char *exe, int elen, const char *args, int alen);
 void gs_proc_rendezvous(int err);
+int gs_proc_rec_size(void);
+unsigned gs_own_pid(void);
+int gs_proc_list(void *buf, int max);
 */
 import "C"
 
@@ -119,6 +122,12 @@ func MsgComplete(s, code int)        { C.gs_msg_complete(C.int(s), C.int(code)) 
 func MsgDrop(s int)                  { C.gs_msg_drop(C.int(s)) }
 func SesClose(h int)                 { C.gs_ses_close(C.int(h)) }
 func ProcRendezvous(err int)         { C.gs_proc_rendezvous(C.int(err)) }
+func ProcRecSize() int                { return int(C.gs_proc_rec_size()) }
+func OwnPID() uint32                  { return uint32(C.gs_own_pid()) }
+
+// ProcList fills buf with records of gosym programs (layout: TGsProcRec in symrt.cpp) and returns how many there
+// are (may be more than fit), or an error code.
+func ProcList(buf []byte, max int) int { return int(C.gs_proc_list(ptr(buf), C.int(max))) }
 
 func SesConnect(name string, major, minor, build, slots int) int {
 	p, n := cstr(name)

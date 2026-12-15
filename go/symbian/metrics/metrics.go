@@ -13,7 +13,8 @@
 //	key 0xFF        the number of JSON chunks
 //	key 0x100 + i   chunk i of a JSON object {"name": value, ...}, at most 250 bytes each
 //
-// Read them on the PC with `gosym metrics DIR` (qembian), or on the phone with diag5800's Publish & Subscribe page.
+// Read them on the PC with `gosym metrics DIR` (qembian), on the phone with tools/gotop or diag5800's Publish &
+// Subscribe page, or from Go with Read.
 // Runtime metrics (keys 1..8): uptime_s, heap_alloc, heap_sys, total_alloc, mallocs, frees, live_objects, goroutines.
 package metrics
 
