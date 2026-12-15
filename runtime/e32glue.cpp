@@ -156,6 +156,10 @@ extern "C" void gs_data_range(unsigned long* aStart, unsigned long* aEnd) {
 static TInt Worker(TAny*) {
   CTrapCleanup* tc = CTrapCleanup::New();
   if (!tc) return KErrNoMemory;
+  // An active scheduler for libraries that work through active objects (CSecureSocket and ssl.dll): Go never
+  // starts it; net.cpp runs ready active objects while it waits for a request (CActiveScheduler::RunIfReady).
+  CActiveScheduler* as = new CActiveScheduler;
+  if (as) CActiveScheduler::Install(as);
   ParseArgs();
   if (GOSYM_CONSOLE) {
     TBuf<64> title; title.Copy(TPtrC8((const TUint8*)GOSYM_NAME).Left(64));
@@ -184,6 +188,7 @@ static TInt Worker(TAny*) {
     if (gWait) { gCons->Printf(_L("\n[exit %d] Press a key"), code); gCons->Getch(); }
     delete gCons; gCons = NULL;
   }
+  delete as;
   delete tc;
   return code;
 }

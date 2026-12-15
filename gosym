@@ -254,7 +254,7 @@ EOF
 symdev_project() {
   local t=$B/rt sources="e32glue.cpp wasi.c app.c wasm-rt-impl.c wasm-rt-mem-impl.c"
   local libs="euser.lib libc.lib libm.lib libpthread.lib charconv.lib random.lib hal.lib"
-  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp"; libs="$libs esock.lib insock.lib commdb.lib"; fi
+  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib"; fi
   local x; for x in $XSRC; do sources="$sources $(basename "$x")"; done
   libs="$libs $XLIBS"
   mkdir -p "$t"

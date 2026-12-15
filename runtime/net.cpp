@@ -16,6 +16,7 @@
 #include <es_sock.h>
 #include <in_sock.h>
 #include <commdbconnpref.h>
+#include <securesocket.h>
 
 const TInt GS_PENDING = -1000000;
 const TInt GS_H_CONN = -1;
@@ -25,7 +26,11 @@ const TInt GS_TX = 0x10000;
 const TInt KRecvBuf = 4096;
 const TInt KSendBuf = 8192;
 
-enum TOpKind { EOpNone, EOpConnStart, EOpDns, EOpConnect, EOpSend, EOpRecv, EOpAccept };
+enum TOpKind { EOpNone, EOpConnStart, EOpDns, EOpConnect, EOpSend, EOpRecv, EOpAccept, EOpTlsHandshake };
+
+// gosym's ALPN option for CSecureSocket (sslgo/gotlsd understand it; the stock ssl.dll returns an error):
+// SetOpt with a comma-separated protocol list before the handshake, GetOpt for the negotiated protocol after it.
+const TUint KSoGosymAlpn = 0xE58A;
 
 struct TOp {
   TRequestStatus iStatus;
@@ -36,7 +41,7 @@ struct TOp {
 };
 
 struct TSock {
-  TSock() : iOpen(EFalse), iStream(EFalse), iRecvLen(0), iAccepted(-1) {
+  TSock() : iOpen(EFalse), iStream(EFalse), iRecvLen(0), iAccepted(-1), iTls(NULL) {
     iOp.iKind = EOpNone; iOp.iPending = EFalse; iOp.iConsumed = EFalse; iOp.iResult = 0;
     iTx.iKind = EOpNone; iTx.iPending = EFalse; iTx.iConsumed = EFalse; iTx.iResult = 0;
   }
@@ -50,6 +55,8 @@ struct TSock {
   TInt iRecvLen;       // bytes in iRecv not yet taken
   TBuf8<KSendBuf> iSend;
   TInt iAccepted;      // accept: handle of the new socket
+  CSecureSocket* iTls; // after gs_sock_tls_start: send and receive go through the phone's TLS (ssl.dll)
+  TBuf8<256> iHost;
 };
 
 static RSocketServ gSs;
@@ -82,13 +89,20 @@ static TBool Wait(TOp& aOp, TInt aMs) {
     if (t.CreateLocal() == KErrNone) {
       TRequestStatus ts;
       t.After(ts, aMs * 1000);
-      User::WaitForRequest(aOp.iStatus, ts);   // takes one signal: ours or the timer's
-      if (aOp.iStatus != KRequestPending) {
-        aOp.iConsumed = ETrue;
-        t.Cancel();
-        User::WaitForRequest(ts);
+      // Wait for our request or the timer, and run the active objects that become ready meanwhile:
+      // CSecureSocket and ssl.dll work through active objects in this thread. Signals for anything else
+      // (another operation of this file) are put back for their owner.
+      TInt stray = 0;
+      for (;;) {
+        User::WaitForAnyRequest();
+        if (aOp.iStatus != KRequestPending) { aOp.iConsumed = ETrue; break; }
+        if (ts != KRequestPending) break;               // the timer's signal
+        TInt err;
+        if (!CActiveScheduler::RunIfReady(err, CActive::EPriorityIdle)) stray++;
       }
+      if (ts == KRequestPending) { t.Cancel(); User::WaitForRequest(ts); }
       t.Close();
+      while (stray-- > 0) RThread().RequestSignal();
     }
   }
   if (aOp.iStatus == KRequestPending) return EFalse;
@@ -120,7 +134,7 @@ static TInt Finish(TInt aH, TOp& aOp) {
         return a.Family() == KAfInet ? KErrNone : KErrNotSupported;
       }
     case EOpRecv:
-      if (err == KErrEof) return 0;                 // end of stream
+      if (err == KErrEof || err == KErrSSLAlertCloseNotify) return 0;   // end of stream
       if (err != KErrNone) return err;
       { TSock* s = gSocks[aH]; s->iRecvLen = s->iRecv.Length(); return s->iRecvLen; }
     case EOpSend:
@@ -157,8 +171,9 @@ void gs_net_cancel(int h) {
   else {
     RSocket& so = gSocks[h & ~GS_TX]->iSock;
     switch (op->iKind) {                            // only this direction: the other one may still run
-      case EOpSend: so.CancelSend(); break;
-      case EOpRecv: so.CancelRecv(); break;
+      case EOpSend: if (gSocks[h & ~GS_TX]->iTls) gSocks[h & ~GS_TX]->iTls->CancelSend(); else so.CancelSend(); break;
+      case EOpRecv: if (gSocks[h]->iTls) gSocks[h]->iTls->CancelRecv(); else so.CancelRecv(); break;
+      case EOpTlsHandshake: gSocks[h]->iTls->CancelHandshake(); break;
       case EOpConnect: so.CancelConnect(); break;
       case EOpAccept: so.CancelAccept(); break;
       default: so.CancelAll();
@@ -274,7 +289,8 @@ int gs_sock_send(int h, const void* aBuf, int aLen) {
   s->iSend.Copy(TPtrC8((const TUint8*)aBuf, Min(aLen, KSendBuf)));
   if (s->iTx.iPending) return KErrInUse;            // one send at a time per socket
   Begin(s->iTx, EOpSend);
-  s->iSock.Send(s->iSend, 0, s->iTx.iStatus);
+  if (s->iTls) s->iTls->Send(s->iSend, s->iTx.iStatus);
+  else s->iSock.Send(s->iSend, 0, s->iTx.iStatus);
   return GS_PENDING;
 }
 // Receive up to KRecvBuf bytes. Poll returns the length (0 = end of stream); gs_sock_take copies it out.
@@ -286,7 +302,8 @@ int gs_sock_recv(int h, int aMax) {
   s->iRecv.SetMax();
   s->iRecv.SetLength(Min(Max(aMax, 1), KRecvBuf));
   Begin(s->iOp, EOpRecv);
-  if (s->iStream) s->iSock.RecvOneOrMore(s->iRecv, 0, s->iOp.iStatus, s->iXfr);
+  if (s->iTls) s->iTls->RecvOneOrMore(s->iRecv, s->iOp.iStatus, s->iXfr);
+  else if (s->iStream) s->iSock.RecvOneOrMore(s->iRecv, 0, s->iOp.iStatus, s->iXfr);
   else s->iSock.Recv(s->iRecv, 0, s->iOp.iStatus);
   return GS_PENDING;
 }
@@ -304,9 +321,40 @@ int gs_sock_close(int h) {
   TSock* s = gSocks[h];
   if (s->iTx.iPending) gs_net_cancel(h | GS_TX);
   if (s->iOp.iPending) gs_net_cancel(h);
+  if (s->iTls) { s->iTls->Close(); delete s->iTls; s->iTls = NULL; }   // Close also closes the socket
   s->iSock.Close();
   delete s; gSocks[h] = NULL;
   return KErrNone;
+}
+// TLS through the phone's own stack (CSecureSocket, which loads ssl.dll: the ROM's or a replacement such as
+// sslgo). On a connected TCP socket; poll h for the handshake. aAlpn: comma-separated protocols or empty.
+int gs_sock_tls_start(int h, const char* aHost, int aHostLen, const char* aAlpn, int aAlpnLen) {
+  if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
+  TSock* s = gSocks[h];
+  if (s->iTls) return KErrAlreadyExists;
+  if (s->iOp.iPending || s->iTx.iPending) return KErrInUse;
+  TRAPD(err, s->iTls = CSecureSocket::NewL(s->iSock, _L("TLS1.0")));
+  if (err != KErrNone) { s->iTls = NULL; return err; }
+  s->iTls->SetDialogMode(EDialogModeUnattended);   // a bad certificate fails; no dialog from a background program
+  s->iHost.Copy(TPtrC8((const TUint8*)aHost, Min(aHostLen, s->iHost.MaxLength())));
+  s->iTls->SetOpt(KSoSSLDomainName, KSolInetSSL, s->iHost);   // SNI and the host name check
+  if (aAlpnLen > 0) {
+    TPtrC8 alpn((const TUint8*)aAlpn, aAlpnLen);
+    s->iTls->SetOpt(KSoGosymAlpn, KSolInetSSL, alpn);          // ignored by a stack without ALPN
+  }
+  Begin(s->iOp, EOpTlsHandshake);
+  s->iTls->StartClientHandshake(s->iOp.iStatus);
+  return GS_PENDING;
+}
+// The protocol ALPN chose (copied to aBuf), 0 when none, < 0 when the TLS stack has no ALPN.
+int gs_sock_tls_alpn(int h, char* aBuf, int aMax) {
+  if (h < 0 || h >= KMaxSocks || !gSocks[h] || !gSocks[h]->iTls) return KErrBadHandle;
+  TBuf8<32> p;
+  TInt err = gSocks[h]->iTls->GetOpt(KSoGosymAlpn, KSolInetSSL, p);
+  if (err != KErrNone) return err;
+  TInt n = Min(p.Length(), aMax);
+  Mem::Copy(aBuf, p.Ptr(), n);
+  return n;
 }
 // The phone's IPv4 address on the connection (host byte order), 0 when unknown.
 unsigned gs_net_local_ip(void) {

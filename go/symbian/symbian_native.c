@@ -32,3 +32,5 @@ __attribute__((weak)) int gs_sock_recv(int h, int m) { (void)h; (void)m; return 
 __attribute__((weak)) int gs_sock_take(int h, void *d, int m) { (void)h; (void)d; (void)m; return -5; }
 __attribute__((weak)) int gs_sock_close(int h) { (void)h; return -5; }
 __attribute__((weak)) unsigned int gs_net_local_ip(void) { return 0; }
+__attribute__((weak)) int gs_sock_tls_start(int h, const char *n, int nl, const char *a, int al) { (void)h; (void)n; (void)nl; (void)a; (void)al; return -5; }
+__attribute__((weak)) int gs_sock_tls_alpn(int h, char *b, int m) { (void)h; (void)b; (void)m; return -5; }
