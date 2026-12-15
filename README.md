@@ -160,7 +160,8 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 | `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability. `WatchExits`: the end of every thread on the phone (panic category and reason, kill and terminate reasons, full thread name, process SID) through the kernel's undertaker; no capability. Section "System events" |
 | `gosym/symbian/connmon` | The Connection Monitor server: `Connections`, attributes (`Int`, `Uint`, `Bool`, `String`, `Package`, `Info`: access point, APN, bearer, status, data volumes, start time, client UIDs), events (`Watch`, `Next`: connection created/deleted, status, bearer, network status and registration, signal strength, packet data availability). No capability. Section "System events" |
 | `gosym/symbian/cbs` | Cell broadcast (3GPP TS 23.041): `Open` a receiver (topics, or all), `Next` gives whole messages (pages joined, repeats dropped, GSM 7-bit / UCS-2 / 8-bit decoded, language), `NextPage` the raw 88-byte pages; `IsWarning` for the public warning range 4352-6399. No capability. Section "Cell broadcast" |
-| `gosym/symbian/hwrm` | Vibration (`Vibrate`, `StopVibra`, `VibraEnabled`) and lights (`LightOn`, `LightOff`, `LightBlink` of the display / keyboard) through S60's Hardware Resource Manager. No capability. Section "Alerts" |
+| `gosym/symbian/hwrm` | Vibration (`Vibrate`, `StopVibra`, `VibraEnabled`) and lights (`LightOn`, `LightOff`, `LightBlink` of the display / keyboard) through S60's Hardware Resource Manager. No capability. Section "Alerts". Power state: `ReadPowerState`, `WatchPowerState` (battery level 0-7, battery status, charging status). Section "Telephony and power state" |
+| `gosym/symbian/telephony` | The ETel third-party API (`CTelephony`): `BatteryInfo`, `SignalStrength`, `Indicator`, `FlightMode`, `NetworkRegistration`, `NetworkName`, `OperatorName`, `PhoneID`, and `Notify...` for the next change of each; `NetworkInfo` and `SubscriberID` need ReadDeviceData. Section "Telephony and power state" |
 | `gosym/symbian/sound` | Tones (`Tone`, also dual), sound files (`File`) and sounds from memory (`Data`, `PCM16WAV`) through MMF, with volume, priority and preference, repeats; `Wait`, `Stop`, `Playing`. One sound at a time. Section "Alerts" |
 | `gosym/symbian/ui` | The S60 (Avkon) UI for `ui = true`: `Run`, title, a list (one or two lines per row), the Options menu, softkeys, notes, `Events()` (menu command, select, open, Exit, Back), `Foreground`/`Background`. Section "User interface" |
 
@@ -670,6 +671,39 @@ publisher means by it; not an error code from the read].
 **Log files**: components that use FLogger write to `C:\Logs\<dir>\` only when that folder exists. `os.Mkdir` makes
 it, `os.ReadDir` lists it.
 
+## Telephony and power state (native backend)
+
+Two shims for the phone's state, shaped like their Symbian APIs:
+
+- `gosym/symbian/telephony` is `CTelephony` (`etel3rdparty.h`, `runtime/telglue.cpp`): `Open`, then `BatteryInfo`
+  (`GetBatteryInfo`: power status and charge in percent), `SignalStrength` (dBm and bars), `Indicator` (charger,
+  network, call in progress, each with "reported at all"), `FlightMode`, `NetworkRegistration`, `NetworkName`,
+  `OperatorName`, `PhoneID` (manufacturer, model, IMEI), `NetworkInfo` (mode, MCC/MNC, names, LAC and cell ID) and
+  `SubscriberID` (IMSI). `NotifyBatteryInfo`, `NotifySignalStrength`, `NotifyIndicator`, `NotifyFlightMode`,
+  `NotifyNetworkRegistration` and `NotifyNetworkInfo` wait for the next change (`NotifyChange`), with a deadline.
+  Capabilities from CTelephony's documentation in the Symbian source (`etel3rdpartyapi/src/Telephony.cpp`): none,
+  except `NetworkInfo`, `NotifyNetworkInfo` and `SubscriberID` (ReadDeviceData).
+- `hwrm.ReadPowerState` and `hwrm.WatchPowerState` read HWRM's power state keys (Publish & Subscribe category
+  `KPSUidHWRMPowerState` 0x10205041, `hwrmpowerstatesdkpskeys.h`): battery level as the 8 steps of the indicator,
+  battery status (ok, low, empty) and charging status. `PowerWatcher.Next` returns only states that differ from the
+  last one (the phone sets the keys one by one).
+- CTelephony takes one outstanding request per operation; the package serialises calls of the same kind, so a
+  `Notify...` and a get of the same value can run at the same time, two gets of it cannot overlap.
+
+Verified in qembian (2026-12-16, `examples/gosensors`, 5800 ROM `wlan-hostbridge` with the host bridge; the seed's
+phone is in the Offline profile):
+
+- `PhoneID` (Nokia, 5800 XpressMusic, the session's IMEI), `BatteryInfo`, `Indicator`, `FlightMode` (on),
+  `NetworkRegistration` (denied), the power state keys.
+- Change notifications: `sydb battery 20 charger charging` and back gave `NotifyBatteryInfo` (28 %, 85 %) and the
+  power watcher (charger, then level) within a second.
+- In flight mode CTelephony refuses `SignalStrength`, `NetworkName`, `OperatorName` and `NetworkInfo` with
+  KErrAccessDenied (-21). These, and their notifications, are not verified yet (they need a phone on a network: the
+  S24 app or the real 5800).
+- qembian's battery model: CTelephony's battery status reads "power fault" while the charge level follows `sydb
+  battery`; the indicator's charger bit stays off while HWRM reports the charger. [inferred: the fake modem's EM and
+  the host bridge's power service are separate sources.]
+
 ## Limits
 
 - The worker thread has 80 KB of stack (the kernel maximum). wasm2c stops a program at call depth 200 with
@@ -688,6 +722,7 @@ it, `os.ReadDir` lists it.
 | `runtime/wasi.c` | All WASI preview 1 functions and the `symbian` import module; also the PC `main` |
 | `runtime/e32glue.cpp` | `E32Main`, worker thread, console, debug log, clocks, sleep, random, arguments |
 | `runtime/hwrmglue.cpp` | Native backend: `CHWRMVibra` and `CHWRMLight` for `gosym/symbian/hwrm` |
+| `runtime/telglue.cpp` | Native backend: `CTelephony` for `gosym/symbian/telephony` (one slot per operation; callbacks run in the Go thread while Go waits) |
 | `runtime/soundglue.cpp` | Native backend: `CMdaAudioToneUtility` and `CMdaAudioPlayerUtility` for `gosym/symbian/sound` (callbacks run in the Go thread's active scheduler while Go waits) |
 | `runtime/undglue.cpp` | Native backend: `RUndertaker` for `proc.WatchExits` |
 | `runtime/connmonglue.cpp` | Native backend: `RConnectionMonitor` for `gosym/symbian/connmon` (events through connmon's active object in the Go thread) |

@@ -81,3 +81,7 @@ func CmTake(buf []byte) (v, n int)                 { return 0, 0 }
 func CmCancel()                                    {}
 func CmClose()                                     {}
 func CmSetUint(conn, sub, attr, v uint32) int      { return notSupported }
+func TelOpen() int                                 { return notSupported }
+func TelStart(s int) int                           { return notSupported }
+func TelCancel(s int)                              {}
+func TelTake(s int, w *[8]int32, buf []byte) int   { return 0 }

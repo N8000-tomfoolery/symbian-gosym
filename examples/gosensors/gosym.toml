@@ -1,0 +1,8 @@
+# gosym project file (../../README.md): test of gosym/symbian/telephony (CTelephony) and hwrm's power state.
+name = "gosensors"
+uid3 = "0xe5800ac1"
+compiler = "tinygo-native"
+capabilities = []          # NetworkInfo and SubscriberID need ReadDeviceData; without it they fail with -46
+console = true
+heap_mb = 16
+version = "1.0.0"

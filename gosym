@@ -296,7 +296,7 @@ go_to_native() {
   put "$G/runtime/cbsglue.cpp" "$S/src/cbsglue.cpp"
   put "$G/runtime/hwrmglue.cpp" "$S/src/hwrmglue.cpp"; put "$G/runtime/soundglue.cpp" "$S/src/soundglue.cpp"
   put "$G/runtime/undglue.cpp" "$S/src/undglue.cpp"; put "$G/runtime/connmonglue.cpp" "$S/src/connmonglue.cpp"
-  put "$G/runtime/httpglue.cpp" "$S/src/httpglue.cpp"
+  put "$G/runtime/httpglue.cpp" "$S/src/httpglue.cpp"; put "$G/runtime/telglue.cpp" "$S/src/telglue.cpp"
   local x h
   for x in $XSRC; do
     [ -f "$P/$x" ] || die "sources: no file $P/$x"
@@ -442,7 +442,7 @@ privileged() {
 symdev_project() {
   local t=$B/rt sources="e32glue.cpp wasi.c app.c wasm-rt-impl.c wasm-rt-mem-impl.c"
   local libs="euser.lib libc.lib libm.lib libpthread.lib charconv.lib random.lib hal.lib"
-  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp undglue.cpp connmonglue.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib connmon.lib"; fi
+  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp undglue.cpp connmonglue.cpp telglue.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib connmon.lib etel3rdparty.lib"; fi
   if [ "$BACKEND" = native ] && [ "${SYSHTTP:-false}" = true ]; then sources="$sources httpglue.cpp"; libs="$libs http.lib inetprotutil.lib bafl.lib"; fi
   local res=""
   if [ "$UI" = true ]; then

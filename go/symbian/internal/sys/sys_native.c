@@ -74,3 +74,7 @@ W int gs_cm_take(int *v, void *b, int m) { (void)b; (void)m; *v = 0; return 0; }
 W int gs_cm_set_uint(unsigned c, unsigned s, unsigned a, unsigned v) { (void)c; (void)s; (void)a; (void)v; return -5; }
 W void gs_cm_cancel(void) {}
 W void gs_cm_close(void) {}
+W int gs_tel_open(void) { return -5; }
+W int gs_tel_start(int s) { (void)s; return -5; }
+W int gs_tel_take(int s, int *w, void *b, int m) { (void)s; (void)w; (void)b; (void)m; return 0; }
+W void gs_tel_cancel(int s) { (void)s; }

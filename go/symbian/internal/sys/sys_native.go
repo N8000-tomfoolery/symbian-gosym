@@ -59,6 +59,10 @@ int gs_snd_file(const char *path, int len, int repeats, int silenceUs);
 int gs_snd_data(const void *data, int len, int repeats, int silenceUs);
 int gs_snd_state(int *result);
 void gs_snd_stop(void);
+int gs_tel_open(void);
+int gs_tel_start(int s);
+int gs_tel_take(int s, int *w, void *buf, int max);
+void gs_tel_cancel(int s);
 int gs_und_rec_size(void);
 int gs_und_open(void);
 int gs_und_start(void);
@@ -301,3 +305,13 @@ func CmSetUint(conn, sub, attr, v uint32) int {
 }
 func CmCancel() { C.gs_cm_cancel() }
 func CmClose()  { C.gs_cm_close() }
+
+// Telephony (runtime/telglue.cpp): CTelephony, one slot per operation.
+func TelOpen() int       { return int(C.gs_tel_open()) }
+func TelStart(s int) int { return int(C.gs_tel_start(C.int(s))) }
+func TelCancel(s int)    { C.gs_tel_cancel(C.int(s)) }
+
+// TelTake copies slot s's completed result: numbers into w, strings ('\n' after each) into buf; returns their length.
+func TelTake(s int, w *[8]int32, buf []byte) int {
+	return int(C.gs_tel_take(C.int(s), (*C.int)(unsafe.Pointer(&w[0])), ptr(buf), C.int(len(buf))))
+}
