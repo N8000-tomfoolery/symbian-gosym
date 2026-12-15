@@ -175,6 +175,19 @@ EOF
 }
 # ---- native backend: TinyGo -> ARM object (no wasm) ----
 TINYGO_NATIVE_FLAGS=(-gc=conservative -scheduler=tasks -tags gosym_native)   # + -opt/-no-debug per DEBUG
+# The toolchain into the program (gosym/symbian: GoVersion, TinyGoVersion, LLVMVersion, GosymVersion; see
+# symbian.Toolchain), for programs that import gosym/symbian. Values without spaces: -X takes no quoting here.
+build_info_ldflags() {   # build_info_ldflags TINYGO_STORE_PATH GO_STORE_PATH -> "-ldflags=..." or nothing
+  grep -q 'gosym/symbian' "$P/go.mod" 2>/dev/null || return 0
+  local v gov tgv llv gs
+  v=$(PATH=$1/bin:$2/bin:$PATH tinygo version 2>/dev/null)   # tinygo version 0.41.1 ... (using go version go1.25.14 and LLVM version 20.1.8)
+  tgv=$(sed -n 's/^tinygo version \([^ ]*\).*/\1/p' <<< "$v")
+  gov=$(sed -n 's/.*using go version \([^ ]*\).*/\1/p' <<< "$v")
+  llv=$(sed -n 's/.*LLVM version \([^ )]*\).*/\1/p' <<< "$v")
+  gs=$(git -C "$G" rev-parse --short HEAD 2>/dev/null || echo unknown)
+  git -C "$G" diff --quiet HEAD 2>/dev/null || gs="$gs-dirty"
+  echo "-ldflags=-X gosym/symbian.GoVersion=$gov -X gosym/symbian.TinyGoVersion=$tgv -X gosym/symbian.LLVMVersion=$llv -X gosym/symbian.GosymVersion=$gs"
+}
 # gosym's private TINYGOROOT: symlinks to TinyGo's, with the changes of runtime/tinygo-patches.sh (Go's real
 # crypto/tls instead of TinyGo's netdev stub; a list of all goroutines for gdb). The directory name carries a hash
 # of the patches, so a changed patch makes a new root.
@@ -206,8 +219,10 @@ go_to_native() {
   local tgroot; tgroot=$(tinygo_root "$tg" "$go" "$NETHTTP")
   # debug = true: keep DWARF (gdb through sydb dbg, section "Debugging" of README.md) and optimise less.
   local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
+  local bi; bi=$(build_info_ldflags "$tg" "$go")
   (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 \
-    tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${dbg[@]}" -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
+    tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${dbg[@]}" ${bi:+"$bi"} \
+      -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
   # Go's syscall package makes raw Linux system calls ("svc #0"). On Symbian svc is a Symbian kernel call:
   # send each one to native_svc.S -> gosym_linux_syscall() in native.c instead.
   sed -e 's/asm sideeffect "svc #0", "\([^"]*\)"/asm sideeffect "push {lr}\\0Abl gosym_linux_svc\\0Apop {lr}", "\1,~{cc},~{memory}"/' \

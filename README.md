@@ -115,6 +115,10 @@ Recommendation: `tinygo-native`, unless the program needs a package that TinyGo 
 
 ## The program on the phone
 
+The toolchain that built a program is in it: `symbian.GoVersion`, `symbian.TinyGoVersion`, `symbian.LLVMVersion`,
+`symbian.GosymVersion` (gosym commit), and `symbian.Toolchain()` (`"go1.25.14; tinygo 0.41.1; llvm 20.1.8; gosym
+d607dec"`). gosym sets them at link time (native backend, programs that import `gosym/symbian`).
+
 | Go feature | On the 5800 |
 |---|---|
 | `fmt.Print*`, `os.Stdout`, `os.Stderr` | The console window and the debug log (lines `gosym 1:`, `gosym 2:`) |
