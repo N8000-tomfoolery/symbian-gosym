@@ -4,6 +4,9 @@ package sys
 
 import "time"
 
+// Wake: without the native backend WaitEvent returns by itself within a millisecond; nothing to do.
+func Wake() {}
+
 // WaitEvent: without the native backend there are no Symbian events; it waits a millisecond (or until the deadline
 // or done).
 func WaitEvent(deadline time.Time, done <-chan struct{}) {

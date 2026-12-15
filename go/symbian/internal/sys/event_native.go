@@ -13,6 +13,13 @@ func eventChan() chan struct{}
 //go:linkname eventDone runtime.gosymEventDone
 func eventDone()
 
+// Wake lets every goroutine in WaitEvent run and poll its request again, without a Symbian event. For a request
+// whose completion signal gosym took itself (a cancelled socket operation: the socket is then gone), so that its
+// waiter learns about it. Call it from the Go thread.
+//
+//go:linkname Wake runtime.gosymWake
+func Wake()
+
 // WaitEvent blocks the goroutine until the next Symbian event of this program (any request completed, or another
 // thread of the program signalled it), the deadline (zero: none), or done is closed (nil: never). Other goroutines
 // run meanwhile; when none can run, the thread sleeps in the kernel until the event (TinyGo patch 7,

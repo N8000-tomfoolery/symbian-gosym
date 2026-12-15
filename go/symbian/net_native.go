@@ -359,7 +359,13 @@ func (netdev) RecvFrom(fd int, buf []byte, deadline time.Time) (int, netip.AddrP
 }
 
 func (netdev) Close(fd int) error {
-	if r := int(C.gs_sock_close(C.int(fd))); r < 0 {
+	r := int(C.gs_sock_close(C.int(fd)))
+	// gs_sock_close cancels the socket's pending send and receive and takes their completion signals itself, so no
+	// event is left for a goroutine that waits in Recv or Send on this socket (another goroutine: Go's net/http and
+	// gRPC read in one goroutine and close in another). Wake the waiters: they poll again and get KErrBadHandle.
+	// Before this, gRPC's ClientConn.Close hung for ever on a plain TCP connection (waiting for its reader).
+	sys.Wake()
+	if r < 0 {
 		return symErr("close", r)
 	}
 	return nil
