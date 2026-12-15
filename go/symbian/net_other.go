@@ -29,6 +29,9 @@ type TLSConn struct{ net.Conn }
 // NegotiatedProtocol is the protocol ALPN chose (native backend only).
 func (c *TLSConn) NegotiatedProtocol() string { return "" }
 
+// ALPNSupported reports whether the phone's TLS stack supports ALPN (native backend only).
+func (c *TLSConn) ALPNSupported() bool { return false }
+
 // DialTLS does TLS through the phone's TLS stack (native backend only, tls_native.go).
 func DialTLS(ctx context.Context, addr, serverName string, alpn []string) (*TLSConn, error) {
 	return nil, errors.New("symbian: DialTLS needs compiler = \"tinygo-native\" on the phone")

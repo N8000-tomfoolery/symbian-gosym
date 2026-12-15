@@ -32,6 +32,7 @@ type TLSConn struct {
 	local    netip.AddrPort
 	remote   netip.AddrPort
 	alpn     string
+	alpnOK   bool // the TLS stack supports gosym's ALPN option
 	mu       sync.Mutex
 	rdl, wdl time.Time
 	closed   bool
@@ -86,7 +87,9 @@ func DialTLS(ctx context.Context, addr, serverName string, alpn []string) (*TLSC
 	}
 	c := &TLSConn{fd: fd, remote: ap, host: serverName}
 	var buf [32]byte
-	if n := int(C.gs_sock_tls_alpn(C.int(fd), (*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf)))); n > 0 {
+	n := int(C.gs_sock_tls_alpn(C.int(fd), (*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf))))
+	c.alpnOK = n >= 0
+	if n > 0 {
 		c.alpn = string(buf[:n])
 	}
 	return c, nil
@@ -122,6 +125,9 @@ func runCtx(ctx context.Context, op string, h int, r int, deadline time.Time) (i
 
 // NegotiatedProtocol is the protocol ALPN chose ("h2", "http/1.1"), or "" (no ALPN in the stack, or none chosen).
 func (c *TLSConn) NegotiatedProtocol() string { return c.alpn }
+
+// ALPNSupported reports whether the phone's TLS stack supports ALPN (sslgo does; the ROM's ssl.dll does not).
+func (c *TLSConn) ALPNSupported() bool { return c.alpnOK }
 
 // ServerName is the name used for SNI and the certificate check.
 func (c *TLSConn) ServerName() string { return c.host }
