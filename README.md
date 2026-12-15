@@ -78,7 +78,7 @@ Tools: `tools/gotop` (the running gosym programs on the phone, with their metric
 | `clean [DIR]` | Remove `DIR/build/gosym` and the outputs |
 | `doctor` | Check GCCE, symdev, the Open C SDK tree, qembian and the nixpkgs tools |
 | `compile [DIR] [--compiler C] [-- GO-BUILD-FLAGS]` | The Go part of `build` only (native: TinyGo with gosym's patches to `app.o`; wasm: `app.c`). Needs no SDK or GCCE (section "Tests") |
-| `test [DIR] [--arm] [-- ARGS]` | `go test` (ARGS, default `./...`) on the PC; `--arm`: each package with tests as a TinyGo binary for 32-bit ARM (GOARM=6) with gosym's patches, run under qemu-arm (section "Tests") |
+| `test [DIR] [--arm\|--phone] [--session S] [-- ARGS]` | `go test` (ARGS, default `./...`) on the PC; `--arm`: each package with tests as a TinyGo binary for 32-bit ARM (GOARM=6) with gosym's patches, run under qemu-arm; `--phone`: the tests of the package in DIR as a gosym EXE in qembian (section "Tests") |
 | `tinygoroot [--nethttp tinygo\|go]` | Print gosym's patched TinyGo root (made if needed), for plain `tinygo build` runs with gosym's patches |
 
 `run` and `install` use the qembian session `$QEMBIAN/build/sydb-gosym` and start it if it does not run.
@@ -345,7 +345,26 @@ Tests of your own projects: `gosym test DIR` and `gosym test DIR --arm`. Both te
 their desktop stand-ins, so Symbian calls return KErrNotSupported (-5). `--arm` adds what differs from Go on the
 PC: TinyGo's runtime and standard library with gosym's patches (GC, goroutines), and 32 bits. The test binaries are
 built without the `gosym_native` tag and with GOARM=6 (the 5800's ARM11; phone builds use ARMv5). What needs the
-phone (properties, IPC, sockets, the UI) stays with `gosym run` (for example `examples/golib`).
+phone (properties, IPC, sockets, the UI) runs with `--phone`:
+
+- `gosym test DIR --phone [--session S] [-- -test.v -test.run=Name]`: the tests of the one package in DIR become a
+  gosym program. gosym copies the package into `build/_gosymtest/` inside its module (with the `_test.go` files
+  renamed into the build; `./...` skips directories that start with `_`), writes a `main` that runs the
+  `TestXxx` functions through `testing.MainStart` (as `go test` does; a package `main` keeps its own code, its
+  `func main` renamed), builds it with UID3 0xE5800A9D and the capabilities, `nethttp` and `heap_mb` of the
+  project's `gosym.toml`, runs it in qembian and reads the exit status and `PASS`.
+- Tests that need the phone skip themselves elsewhere: `if !sys.Supported { t.Skip(...) }` inside gosym, or
+  `if !symbian.OnPhone { t.Skip(...) }` in programs. So one test file serves all three levels.
+- gosym's own: `go/symbian/property` (define, int, bytes and large bytes, a watcher woken by a change, a deadline,
+  another program's category refused), `ipc` (a server in the test: ints, descriptors, an unknown function, the
+  client's SID, a late completion while another goroutine runs, a timed-out Wait continued, a missing server),
+  `metrics` (publish and read back), `proc` (the own entry). `tests/run.sh phone` runs them (not in CI: it needs
+  qembian with the 5800 ROM). Verified in qembian 2026-12-15, also gohttp's `gohttpd` tests (a package `main`).
+- `t.Fatal`, `t.FailNow` and `t.Skip` end the test (patch 8 of `runtime/tinygo-patches.sh`): TinyGo's own
+  `testing` only marked the test and let it run on. With the patch each test runs in its own goroutine, ended by
+  `runtime.Goexit`; deferred functions still run. This applies to `--arm` and `--phone`.
+- Not yet: external test packages (`package X_test`), benchmarks, examples, fuzzing; tests that need the access
+  point dialog (sockets) need someone or a script to answer it, as with `gosym run`.
 
 A warm run takes about 5 minutes. Not covered (needs the SDK, GCCE or qembian with a 5800 ROM): the Symbian link,
 `package`, and running on the phone (`gosym run` of the examples, by hand).

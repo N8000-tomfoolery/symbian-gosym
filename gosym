@@ -7,8 +7,9 @@
 # Commands (DIR is the Go project with gosym.toml; default: the current directory):
 #   gosym new DIR [--name N] [--uid3 0xE...] [--compiler tinygo|go|tinygo-native]   make a project
 #   gosym build [DIR] [--compiler C] [--debug] [-- GO-BUILD-FLAGS]    -> DIR/build/NAME.exe (+ NAME.debug.elf)
-#   gosym test [DIR] [--arm] [-- ARGS]                                go test on the PC; --arm: TinyGo with gosym's
-#                                                                     patches on 32-bit ARM under qemu-arm (README "Tests")
+#   gosym test [DIR] [--arm|--phone] [--session S] [-- ARGS]          go test on the PC; --arm: TinyGo with gosym's
+#                                                                     patches on 32-bit ARM under qemu-arm; --phone: the
+#                                                                     package's tests as a gosym EXE in qembian (README "Tests")
 #   gosym compile [DIR] [--compiler C] [-- GO-BUILD-FLAGS]            the Go part only (native: app.o, wasm: app.c); needs
 #                                                                     no SDK or GCCE (CI: tests/run.sh)
 #   gosym package [DIR] [--compiler C]                                -> DIR/build/NAME.sisx (self-signed)
@@ -62,13 +63,14 @@ toolchain() {   # symdev and GCCE: SYMDEV_ENV (sourced) or the environment. Sets
 
 # ---- arguments ----
 CMD=${1:-help}; shift || true
-DIR=.; ARM=0; NETHTTP_OPT=tinygo; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
+DIR=.; ARM=0; PHONE=0; NETHTTP_OPT=tinygo; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
 if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then DIR=$1; shift; fi
 while [ $# -gt 0 ]; do
   case $1 in
     --compiler) COMPILER_OPT=$2; shift 2;;
     --nethttp) NETHTTP_OPT=$2; shift 2;;
     --arm) ARM=1; shift;;
+    --phone) PHONE=1; shift;;
     --session) SESSION=$2; shift 2;;
     --wait) WAIT=$2; shift 2;;
     --screenshot) SHOT=$(readlink -f "$2"); shift 2;;
@@ -495,8 +497,9 @@ compile() {
 # only: Symbian calls return KErrNotSupported (-5); what needs the phone stays with `gosym run`.
 test() {
   P=$(cd "$DIR" && pwd) || die "no directory $DIR"
-  [ -f "$P/go.mod" ] || die "$P has no go.mod"
   local go; go=$(nixpath go); [ -n "$go" ] || die "cannot get nixpkgs#go"
+  [ "$(cd "$P" && "$go/bin/go" env GOMOD)" != /dev/null ] || die "$P is not in a Go module"
+  [ "$PHONE" = 1 ] && { phonetest "$go"; return; }
   if [ "$ARM" = 0 ]; then
     [ ${#EXTRA[@]} -gt 0 ] || EXTRA=(./...)
     (cd "$P" && "$go/bin/go" test "${EXTRA[@]}"); return
@@ -518,6 +521,79 @@ test() {
   done
   [ $fails = 0 ] || die "$fails of $n packages failed (arm)"
   say "$n packages passed (arm)"
+}
+# gosym test --phone: the tests of the one package in DIR as a gosym EXE, run in qembian. TinyGo cannot emit a test
+# binary as IR, so gosym makes a program of them: a copy of the package (in the module, under build/_gosymtest:
+# `./...` patterns skip directories that start with _) with its _test.go files renamed into the build, and a
+# generated main that runs the TestXxx functions through testing.MainStart, as `go test` does. The EXE gets UID3
+# 0xE5800A9D and the capabilities, nethttp and heap_mb of the project's gosym.toml (else NetworkServices).
+# Not supported yet: external tests (package X_test), benchmarks, examples, fuzz targets. ARGS go to the test
+# program (for example -test.v -test.run=Name).
+phonetest() {
+  local go=$1 mod modroot modpath pkgpath pkgname sub T M f tests t caps nethttp heap xt=0
+  modroot=$(cd "$P" && "$go/bin/go" env GOMOD) && modroot=$(dirname "$modroot") || die "no Go module for $P"
+  modpath=$(cd "$modroot" && "$go/bin/go" list -m) || die "go list -m failed"
+  pkgpath=$(cd "$P" && "$go/bin/go" list -f '{{.ImportPath}}' .) || die "go list failed in $P"
+  pkgname=$(cd "$P" && "$go/bin/go" list -f '{{.Name}}' .)
+  sub=$(echo "$pkgpath" | tr '/.' '__')
+  T=$modroot/build/_gosymtest/$sub
+  [ ! -e "$T" ] || chmod -R u+w "$T"; rm -rf "$T"; mkdir -p "$T/pkg"
+  for f in "$P"/*; do   # the package files, not the module files (the copy stays part of the module)
+    case ${f##*/} in go.mod|go.sum|go.work|go.work.sum) continue;; esac
+    [ -f "$f" ] && cp "$f" "$T/pkg/"
+  done
+  for f in "$T"/pkg/*_test.go; do
+    [ -f "$f" ] || continue
+    if grep -qE '^package [A-Za-z0-9_]+_test$' "$f"; then rm "$f"; xt=1; continue; fi
+    mv "$f" "${f%_test.go}_gosymtest.go"
+  done
+  [ $xt = 0 ] || say "external tests (package ${pkgname}_test) are not run on the phone yet"
+  tests=$(sed -n -E 's/^func (Test[A-Z0-9_][A-Za-z0-9_]*)\(t \*testing\.T\) \{.*/\1/p' "$T"/pkg/*_gosymtest.go 2>/dev/null)
+  [ -n "$tests" ] || die "no TestXxx(t *testing.T) functions in $P"
+  if [ "$pkgname" = main ]; then
+    M=$T/pkg; t=""
+    for f in "$M"/*.go; do sed -i -E 's/^func main\(\) \{/func gosymTestOrigMain() {/' "$f"; done
+  else
+    M=$T/main; mkdir -p "$M"; t="tp."
+  fi
+  {
+    echo "// Generated by gosym test --phone: runs the tests of $pkgpath (testing.MainStart, as go test does)."
+    echo "package main"
+    echo
+    echo 'import ('
+    echo '	"os"'
+    echo '	"regexp"'
+    echo '	"testing"'
+    [ -n "$t" ] && echo "	tp \"$modpath/build/_gosymtest/$sub/pkg\""
+    echo ')'
+    echo
+    echo 'type gosymTestDeps struct{}'
+    echo
+    echo 'func (gosymTestDeps) MatchString(pat, str string) (bool, error) { return regexp.MatchString(pat, str) }'
+    echo
+    echo 'func main() {'
+    echo '	tests := []testing.InternalTest{'
+    for f in $tests; do echo "		{Name: \"$f\", F: $t$f},"; done
+    echo '	}'
+    echo '	os.Exit(testing.MainStart(gosymTestDeps{}, tests, nil, nil, nil).Run())'
+    echo '}'
+  } > "$M/gosym_testmain.go"
+  "$go/bin/gofmt" -w "$M/gosym_testmain.go"
+  caps='["NetworkServices"]'; nethttp=tinygo; heap=64
+  if [ -f "$P/gosym.toml" ]; then
+    caps=$(sed -n -E 's/^[[:space:]]*capabilities[[:space:]]*=[[:space:]]*(\[[^]]*\]).*/\1/p' "$P/gosym.toml" | head -1); caps=${caps:-[]}
+    nethttp=$(sed -n -E 's/^[[:space:]]*nethttp[[:space:]]*=[[:space:]]*"?([a-z]+)"?.*/\1/p' "$P/gosym.toml" | head -1); nethttp=${nethttp:-tinygo}
+    heap=$(sed -n -E 's/^[[:space:]]*heap_mb[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$P/gosym.toml" | head -1); heap=${heap:-64}
+  fi
+  printf '# Generated by gosym test --phone for %s.\nname = "gosymtest"\nuid3 = "0xe5800a9d"\ncompiler = "tinygo-native"\ncapabilities = %s\nconsole = true\nheap_mb = %s\nnethttp = "%s"\n' \
+    "$pkgpath" "$caps" "$heap" "$nethttp" > "$M/gosym.toml"
+  say "testing $pkgpath on the phone ($(echo "$tests" | wc -w) tests, session $SESSION)"
+  local log=$T/run.log rc
+  "$G/gosym" run "$M" --session "$SESSION" --wait "$WAIT" -- "${EXTRA[@]}" 2>&1 | tee "$log"
+  rc=$(sed -n -E 's/^gosym: exit (-?[0-9]+) after .*/\1/p' "$log" | tail -1)
+  if [ "$rc" = 0 ] && grep -q '^PASS$' "$log"; then say "ok      $pkgpath (phone)"; return 0; fi
+  if [ -z "$rc" ]; then die "FAIL    $pkgpath (phone): no exit status (did it run? $log)"; fi
+  die "FAIL    $pkgpath (phone): exit $rc"
 }
 tinygoroot() {
   case $NETHTTP_OPT in tinygo|go) ;; *) die "--nethttp must be tinygo or go";; esac

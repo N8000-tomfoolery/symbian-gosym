@@ -10,6 +10,8 @@
 #   compile   gosym compile of every project: TinyGo with gosym's patches to an ARM object (native), or wasm2c
 #   host      the wasm backend end to end on the PC: examples/gowasm through wasm2c and gcc, run
 #   gcstack   the GC regression test for patch 6 under qemu-arm (tests/gcstack)
+#   phone     (not in the default run, not in CI) the packages' tests that need Symbian, in qembian
+#             (gosym test --phone): needs QEMBIAN (and SYMDEV_ENV, OPENC_EPOCROOT); session: GOSYM_TEST_SESSION
 #
 # Each suite prints "== SUITE: ok" or "== SUITE: FAILED"; the exit status is 1 when one failed.
 set -uo pipefail
@@ -32,7 +34,7 @@ lint() {
     bash -n "$f" || { echo "bash -n: $f"; bad=1; }
     "$sc" -S error -x "$f" || bad=1
   done
-  f=$("$(dirname "$GO")/gofmt" -l go runtime/*.go examples tools tests 2>&1)
+  f=$(find go runtime examples tools tests -name '*.go' -not -path '*/build/*' -print0 | xargs -0 "$(dirname "$GO")/gofmt" -l 2>&1)
   [ -z "$f" ] || { echo "gofmt: these files need gofmt -w:"; echo "$f"; bad=1; }
   return $bad
 }
@@ -77,11 +79,19 @@ gcstack() {
   timeout 900 "$qemu/bin/qemu-arm" "$out/gcstack"
 }
 
+phone() {
+  local p bad=0
+  for p in property ipc metrics proc; do
+    ./gosym test "go/symbian/$p" --phone --session "${GOSYM_TEST_SESSION:-sydb-gosym}" --wait 180 || bad=1
+  done
+  return $bad
+}
+
 SUITES=("$@"); [ ${#SUITES[@]} -gt 0 ] || SUITES=(lint unit arm compile host gcstack)
 echo "gosym tests: $("$GO" version | cut -d' ' -f3), $(nix eval --raw nixpkgs#tinygo.version 2>/dev/null | sed 's/^/tinygo /')"
 failed=()
 for s in "${SUITES[@]}"; do
-  case $s in lint|unit|arm|compile|host|gcstack) ;; *) echo "unknown suite $s"; exit 2;; esac
+  case $s in lint|unit|arm|compile|host|gcstack|phone) ;; *) echo "unknown suite $s"; exit 2;; esac
   echo "== $s"
   t=$(date +%s)
   if "$s"; then echo "== $s: ok ($(( $(date +%s) - t )) s)"; else echo "== $s: FAILED ($(( $(date +%s) - t )) s)"; failed+=("$s"); fi

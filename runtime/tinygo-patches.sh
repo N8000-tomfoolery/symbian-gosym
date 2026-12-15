@@ -121,3 +121,17 @@ perl -0pi -e 's{\t\t\t\tsleepTicks\(timeLeft\)\n}{\t\t\t\tif gosymEventWaiters >
 grep -q 'gosymPoll() // gosym' "$f" || fail "scheduler_cooperative.go: gosymPoll not patched"
 grep -q 'gosymIdle(-1)' "$f" || fail "scheduler_cooperative.go: waitForEvents not patched"
 grep -q 'gosymIdle((ticksToNanoseconds' "$f" || fail "scheduler_cooperative.go: sleepTicks not patched"
+
+# 8. t.Fatal, t.FailNow and t.Skip end the test (README "Tests"). TinyGo's testing runs every test in the caller's
+#    goroutine and only marks it ("FailNow is incomplete, requires runtime.Goexit()"): the test ran on after a failed
+#    check or a skip and crashed or failed on what followed. Now each test runs in its own goroutine, FailNow and
+#    SkipNow end it with runtime.Goexit, and the report is deferred so that it comes also then.
+f=$src/testing/testing.go
+own "$f"
+perl -0pi -e 's{(func \(c \*common\) FailNow\(\) \{\n\tc\.Fail\(\)\n)\n\tc\.finished = true\n\tc\.Error\("FailNow is incomplete, requires runtime\.Goexit\(\)"\)\n\}}{$1\tc.finished = true\n\truntime.Goexit() // gosym: each test runs in its own goroutine (Run)\n\}}' "$f"
+perl -0pi -e 's{(func \(c \*common\) SkipNow\(\) \{\n\tc\.skip\(\)\n\tc\.finished = true\n)\tc\.Error\("SkipNow is incomplete, requires runtime\.Goexit\(\)"\)\n\}}{$1\truntime.Goexit() // gosym: each test runs in its own goroutine (Run)\n\}}' "$f"
+perl -0pi -e 's{\t// Run the test\.\n\tt\.start = time\.Now\(\)\n\tfn\(t\)\n\tt\.duration \+= time\.Since\(t\.start\) // TODO: capture cleanup time, too\.\n\n\tt\.report\(\) // Report after all subtests have finished\.\n\tif t\.parent != nil && !t\.hasSub \{\n\t\tt\.setRan\(\)\n\t\}\n\}}{\t// Run the test. gosym: report also when it ends with runtime.Goexit (FailNow, SkipNow).\n\tt.start = time.Now()\n\tdefer func() {\n\t\tt.duration += time.Since(t.start)\n\t\tt.report() // Report after all subtests have finished.\n\t\tif t.parent != nil && !t.hasSub {\n\t\t\tt.setRan()\n\t\t}\n\t}()\n\tfn(t)\n\}}' "$f"
+perl -0pi -e 's{\n\ttRunner\(&sub, f\)\n\treturn !sub\.failed\n}{\n\tdone := make(chan struct{}) // gosym: its own goroutine, so that FailNow and SkipNow can end it\n\tgo func() {\n\t\tdefer close(done)\n\t\ttRunner(&sub, f)\n\t}()\n\t<-done\n\treturn !sub.failed\n}' "$f"
+[ "$(grep -c 'runtime.Goexit() // gosym' "$f")" = 2 ] || fail "testing.go: FailNow/SkipNow not patched"
+grep -q 'report also when it ends with runtime.Goexit' "$f" || fail "testing.go: tRunner not patched"
+grep -q 'its own goroutine, so that FailNow' "$f" || fail "testing.go: Run not patched"
