@@ -48,3 +48,8 @@ func UICall(op, a int, b, out []byte) int                        { return notSup
 func UIPoll(id int) int                                          { return notSupported }
 func UIRelease(id int)                                           {}
 func UINext() (r, kind, id, index int)                           { return notSupported, 0, 0, 0 }
+func CbsOpen(tsy string) int                                     { return notSupported }
+func CbsStart() int                                              { return notSupported }
+func CbsTake(buf []byte) (n, format int)                         { return 0, 0 }
+func CbsCancel()                                                 {}
+func CbsClose()                                                  {}

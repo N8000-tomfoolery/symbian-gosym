@@ -34,7 +34,7 @@ void GsWakeWorker() {
 // ---- asynchronous requests ----
 
 const TInt KMaxReqs = 64;
-enum TReqKind { EReqFree, EReqIpc, EReqProp };
+enum TReqKind { EReqFree, EReqIpc, EReqProp, EReqExt };   // EReqExt: started by another runtime file (GsReqStart)
 
 struct TReq {
   TReqKind iKind;
@@ -60,6 +60,15 @@ static TInt ReqAlloc(TReqKind aKind) {
   return KErrOverflow;
 }
 static TBool ReqValid(TInt aId) { return aId >= 0 && aId < KMaxReqs && gReq[aId].iKind != EReqFree; }
+
+// For the other runtime files (cbsglue.cpp): take a request slot and start the operation on *aStatus; Go polls and
+// releases it like any other request (gs_req_poll, gs_req_release), and the event wait accounts for its signal. The
+// caller keeps its buffers alive until the request completes. Returns the request id, or KErrOverflow.
+TInt GsReqStart(TRequestStatus*& aStatus) {
+  TInt id = ReqAlloc(EReqExt);
+  if (id >= 0) aStatus = &gReq[id].iStatus;
+  return id;
+}
 
 // ---- Publish & Subscribe handles (for subscriptions) ----
 

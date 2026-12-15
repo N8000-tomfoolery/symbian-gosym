@@ -1,0 +1,8 @@
+# gosym project file (../../README.md): cell broadcast receiver (gosym/symbian/cbs).
+name = "gocbs"
+uid3 = "0xe5800a9e"
+compiler = "tinygo-native"
+capabilities = []
+console = true
+heap_mb = 16
+version = "1.0.0"

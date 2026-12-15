@@ -44,6 +44,11 @@ int gs_ui_call(int op, int a, const void *p, int len, void *out, int outmax);
 int gs_ui_poll(int id);
 void gs_ui_release(int id);
 int gs_ui_next(int *kind, int *id, int *index);
+int gs_cbs_open(const char *tsy, int len);
+int gs_cbs_start(void);
+int gs_cbs_take(void *out, int max, int *format);
+void gs_cbs_cancel(void);
+void gs_cbs_close(void);
 */
 import "C"
 
@@ -180,3 +185,19 @@ func UINext() (r, kind, id, index int) {
 	r = int(C.gs_ui_next(&k, &i, &x))
 	return r, int(k), int(i), int(x)
 }
+
+// Cell broadcast (runtime/cbsglue.cpp): one ETel broadcast receiver per process.
+func CbsOpen(tsy string) int {
+	p, n := cstr(tsy)
+	return int(C.gs_cbs_open(p, n))
+}
+func CbsStart() int { return int(C.gs_cbs_start()) }
+
+// CbsTake copies the completed page into buf and returns its length and data format.
+func CbsTake(buf []byte) (n, format int) {
+	var f C.int
+	n = int(C.gs_cbs_take(ptr(buf), C.int(len(buf)), &f))
+	return n, int(f)
+}
+func CbsCancel() { C.gs_cbs_cancel() }
+func CbsClose()  { C.gs_cbs_close() }

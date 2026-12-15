@@ -42,3 +42,8 @@ W int gs_ui_call(int o, int a, const void *p, int l, void *u, int m) { (void)o; 
 W int gs_ui_poll(int i) { (void)i; return -5; }
 W void gs_ui_release(int i) { (void)i; }
 W int gs_ui_next(int *k, int *i, int *x) { (void)k; (void)i; (void)x; return -5; }
+W int gs_cbs_open(const char *t, int l) { (void)t; (void)l; return -5; }
+W int gs_cbs_start(void) { return -5; }
+W int gs_cbs_take(void *o, int m, int *f) { (void)o; (void)m; *f = 0; return 0; }
+W void gs_cbs_cancel(void) {}
+W void gs_cbs_close(void) {}

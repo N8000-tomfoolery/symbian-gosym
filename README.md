@@ -59,7 +59,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3). `examples/goui` (an app with the S60 UI).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages).
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -156,6 +156,7 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 | `gosym/symbian/metrics` | expvar-like numbers in P&S: `Counter(name)` with `Add`/`Set`, `Start(interval)`, `Publish`. The runtime's numbers (uptime, heap, allocations) are always included |
 | `gosym/symbian/metrics/auto` | `import _ "gosym/symbian/metrics/auto"`: publish the runtime numbers every 2 s, no code |
 | `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability |
+| `gosym/symbian/cbs` | Cell broadcast (3GPP TS 23.041): `Open` a receiver (topics, or all), `Next` gives whole messages (pages joined, repeats dropped, GSM 7-bit / UCS-2 / 8-bit decoded, language), `NextPage` the raw 88-byte pages; `IsWarning` for the public warning range 4352-6399. No capability. Section "Cell broadcast" |
 | `gosym/symbian/ui` | The S60 (Avkon) UI for `ui = true`: `Run`, title, a list (one or two lines per row), the Options menu, softkeys, notes, `Events()` (menu command, select, open, Exit, Back). Section "User interface" |
 
 Waiting (an IPC call, a property change) never blocks the program: the packages poll the request and let other
@@ -531,6 +532,31 @@ both styles, highlight, select and open by key and by tap, notes, the Options me
 Quit, the text view (scrolling by key), the three queries with OK and cancel, UTF-8 text from a query (`ö` = 2
 bytes), title updates from Go while a query is open. `sydb ui` reads the title, softkeys and rows, so the app can be tested by script. Not tested on the real 5800.
 
+## Cell broadcast (native backend)
+
+```go
+r, err := cbs.Open(cbs.Options{Topics: []uint16{919, 4370, 4371}})   // nil Topics: every topic
+m, err := r.Next(time.Time{})            // m.ID, m.Serial, m.Text, m.Language, m.Pages, m.Warning(), m.Immediate()
+```
+
+The receiver opens ETel's broadcast messaging subsession (`RMobileBroadcastMessaging` of the multimode API) through
+the public `RTelSubSessionBase` of `etel.lib`: the public S60 SDKs have no `etelmm` import library, and `etel.lib` is
+on every S60 phone, so every native program links it at no cost. ETel completes a page for every client with a receive
+outstanding (the common TSY marks the request "multiple completion"), so the receiver works next to the phone's own
+cell broadcast application and sees every topic, also those above 999 that S60's own Cell broadcast application drops.
+When the modem has no cell broadcast routing (Reception off in Messaging > Options > Cell broadcast), the first receive
+sets it (common TSY `CMmBroadcastTsy::ReceiveMessageL`). Only GSM pages are decoded (`FormatWCDMA` pages come out of
+`NextPage` without content). One receiver per process.
+
+The joiner (`Joiner`, also usable alone) keeps the pages of a message until all have come (at most `MaxAge`, default
+30 min) and passes a message identifier and serial number once (`Keep`, default 24 h); a new update number in the
+serial number is a new message.
+
+Verified in qembian (2026-12-15, `examples/gocbs`, 5800 RM-356 with qembian's virtual modem and `vnet.py cbs`): a
+2-page message on topic 4371 joined and the repeat dropped; topic 100; with Reception off in the phone's menu the
+receive set the routing and a page on 919 came through; the receiver opens without a SIM and without capabilities.
+Not tested on a real phone or network yet.
+
 ## Limits
 
 - The worker thread has 80 KB of stack (the kernel maximum). wasm2c stops a program at call depth 200 with
@@ -548,6 +574,7 @@ bytes), title updates from Go while a query is open. `sydb ui` reads the title, 
 | `gosym` | The CLI (bash) |
 | `runtime/wasi.c` | All WASI preview 1 functions and the `symbian` import module; also the PC `main` |
 | `runtime/e32glue.cpp` | `E32Main`, worker thread, console, debug log, clocks, sleep, random, arguments |
+| `runtime/cbsglue.cpp` | Native backend: ETel's broadcast messaging subsession for `gosym/symbian/cbs` (through `etel.lib`'s `RTelSubSessionBase`) |
 | `runtime/uiglue.cpp` | `ui = true`: the Avkon app (own `E32Main`), the call pump and the event queue for `gosym/symbian/ui`; stand-ins in other builds |
 | `runtime/gosym-host.h` | The platform functions between the two files above |
 | `runtime/symbian-wasm.h` | wasm2c runtime settings for Symbian (setjmp, call depth, inline aligned memory access) |
