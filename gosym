@@ -194,7 +194,7 @@ build_info_ldflags() {   # build_info_ldflags TINYGO_STORE_PATH GO_STORE_PATH ->
 tinygo_root() {   # tinygo_root TINYGO_STORE_PATH GO_STORE_PATH NETHTTP -> prints the root
   local tg=$1 go=$2 variant=nethttp-$3 goroot root h
   goroot=$(PATH=$tg/bin:$go/bin:$PATH tinygo env GOROOT) || die "tinygo env GOROOT failed"
-  h=$( (cat "$G/runtime/tinygo-patches.sh" "$G/runtime/tls-cache.go"; echo "$variant") | sha256sum | cut -c1-8)
+  h=$( (cat "$G/runtime/tinygo-patches.sh" "$G/runtime/tls-cache.go" "$G/runtime/udpsock_gosym.go"; echo "$variant") | sha256sum | cut -c1-8)
   root=${XDG_CACHE_HOME:-$HOME/.cache}/gosym/tinygoroot-$(basename "$tg")-$variant-$h
   if [ ! -f "$root/.complete" ]; then
     [ -e "$root" ] && chmod -R u+w "$root"   # cp -rs keeps the store's read-only directories

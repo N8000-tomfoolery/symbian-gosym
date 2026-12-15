@@ -41,3 +41,16 @@ if [ "$nethttp" = go ]; then
   chmod -R u+w "$src/net/http"
   [ -e "$src/net/http/h2_bundle.go" ] || fail "net/http: h2_bundle.go missing in $goroot"
 fi
+
+# 4. Unconnected UDP in TinyGo's net (ListenUDP, ReadFrom, WriteTo, the Msg variants, Set*Buffer) for netdevs
+#    with SendTo/RecvFrom (gosym's Symbian netdev; runtime/udpsock_gosym.go). quic-go (HTTP/3) needs them.
+cp "$rt/udpsock_gosym.go" "$src/net/udpsock_gosym.go"
+f=$src/net/udpsock.go
+own "$f"
+perl -0pi -e 's{return 0, nil, errors\.New\("ReadFrom not implemented"\)}{n, a, err := c.gosymReadFrom(b)\n\tif a == nil {\n\t\treturn n, nil, err\n\t}\n\treturn n, a, err}' "$f"
+perl -0pi -e 's{\terr = errors\.New\("ReadMsgUDP not implemented"\)\n\treturn}{\tn, addr, err = c.gosymReadFrom(b)\n\treturn}' "$f"
+perl -0pi -e 's{return 0, errors\.New\("WriteTo not implemented"\)}{return c.gosymWriteTo(b, addr)}' "$f"
+perl -0pi -e 's{return 0, 0, errors\.New\("WriteMsgUDP not implemented"\)}{if addr == nil {\n\t\tn, err = c.gosymWriteTo(b, nil)\n\t\treturn n, 0, err\n\t}\n\tn, err = c.gosymWriteTo(b, addr)\n\treturn n, 0, err}' "$f"
+for m in gosymReadFrom gosymWriteTo; do grep -q "$m" "$f" || fail "udpsock.go: $m not patched in"; done
+[ "$(grep -c 'not implemented' "$f")" = 1 ] || fail "udpsock.go: unexpected 'not implemented' left (only SyscallConn should stay)"
+

@@ -28,6 +28,9 @@ int gs_sock_remote(int h, unsigned int *ip, int *port);
 int gs_sock_send(int h, const void *buf, int len);
 int gs_sock_recv(int h, int max);
 int gs_sock_take(int h, void *dst, int max);
+int gs_sock_sendto(int h, const void *buf, int len, unsigned int ip, int port);
+int gs_sock_recvfrom(int h, int max);
+int gs_sock_from(int h, unsigned int *ip, int *port);
 int gs_sock_close(int h);
 unsigned int gs_net_local_ip(void);
 */
@@ -327,6 +330,36 @@ func (netdev) Recv(fd int, buf []byte, flags int, deadline time.Time) (int, erro
 		return 0, io.EOF
 	}
 	return int(C.gs_sock_take(C.int(fd), unsafe.Pointer(&buf[0]), C.int(len(buf)))), nil
+}
+
+// SendTo and RecvFrom: unconnected UDP (gosym's packetNetdev in TinyGo's net, runtime/udpsock_gosym.go).
+func (netdev) SendTo(fd int, buf []byte, to netip.AddrPort, deadline time.Time) (int, error) {
+	ip, err := ip4(to.Addr())
+	if err != nil {
+		return 0, err
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	if len(buf) > sendChunk {
+		return 0, errors.New("symbian: datagram larger than the send buffer")
+	}
+	r := int(C.gs_sock_sendto(C.int(fd), unsafe.Pointer(&buf[0]), C.int(len(buf)), C.uint(ip), C.int(to.Port())))
+	return run("send to "+to.String(), fd|txHandle, r, deadline)
+}
+
+func (netdev) RecvFrom(fd int, buf []byte, deadline time.Time) (int, netip.AddrPort, error) {
+	if len(buf) == 0 {
+		return 0, netip.AddrPort{}, nil
+	}
+	if _, err := run("receive from", fd, int(C.gs_sock_recvfrom(C.int(fd), C.int(len(buf)))), deadline); err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	var ip C.uint
+	var port C.int
+	C.gs_sock_from(C.int(fd), &ip, &port)
+	n := int(C.gs_sock_take(C.int(fd), unsafe.Pointer(&buf[0]), C.int(len(buf))))
+	return n, netip.AddrPortFrom(addr4(uint32(ip)), uint16(port)), nil
 }
 
 func (netdev) Close(fd int) error {

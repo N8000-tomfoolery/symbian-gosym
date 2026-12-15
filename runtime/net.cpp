@@ -27,6 +27,7 @@ const TInt KRecvBuf = 4096;
 const TInt KSendBuf = 8192;
 
 enum TOpKind { EOpNone, EOpConnStart, EOpDns, EOpConnect, EOpSend, EOpRecv, EOpAccept, EOpTlsHandshake };
+// Unconnected UDP uses EOpSend (SendTo) and EOpRecv (RecvFrom; the sender in TSock::iFrom).
 
 // gosym's ALPN option for CSecureSocket (sslgo/gotlsd understand it; the stock ssl.dll returns an error):
 // SetOpt with a comma-separated protocol list before the handshake, GetOpt for the negotiated protocol after it.
@@ -55,6 +56,8 @@ struct TSock {
   TInt iRecvLen;       // bytes in iRecv not yet taken
   TBuf8<KSendBuf> iSend;
   TInt iAccepted;      // accept: handle of the new socket
+  TInetAddr iFrom;     // RecvFrom: the sender
+  TInetAddr iTo;       // SendTo: the destination (must live until the send completes)
   CSecureSocket* iTls; // after gs_sock_tls_start: send and receive go through the phone's TLS (ssl.dll)
   TBuf8<256> iHost;
 };
@@ -306,6 +309,36 @@ int gs_sock_recv(int h, int aMax) {
   else if (s->iStream) s->iSock.RecvOneOrMore(s->iRecv, 0, s->iOp.iStatus, s->iXfr);
   else s->iSock.Recv(s->iRecv, 0, s->iOp.iStatus);
   return GS_PENDING;
+}
+// Unconnected UDP. Send up to KSendBuf bytes to aIp:aPort; poll h | GS_TX (returns the bytes sent).
+int gs_sock_sendto(int h, const void* aBuf, int aLen, unsigned aIp, int aPort) {
+  if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
+  TSock* s = gSocks[h];
+  if (s->iTx.iPending) return KErrInUse;
+  s->iSend.Copy(TPtrC8((const TUint8*)aBuf, Min(aLen, KSendBuf)));
+  s->iTo = TInetAddr(aIp, aPort);
+  Begin(s->iTx, EOpSend);
+  s->iSock.SendTo(s->iSend, s->iTo, 0, s->iTx.iStatus);
+  return GS_PENDING;
+}
+// Receive one datagram (poll h: its length); gs_sock_take copies it, gs_sock_from gives the sender.
+int gs_sock_recvfrom(int h, int aMax) {
+  if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
+  TSock* s = gSocks[h];
+  if (s->iRecvLen > 0) return s->iRecvLen;
+  if (s->iOp.iPending) return KErrInUse;
+  s->iRecv.SetMax();
+  s->iRecv.SetLength(Min(Max(aMax, 1), KRecvBuf));
+  Begin(s->iOp, EOpRecv);
+  s->iSock.RecvFrom(s->iRecv, s->iFrom, 0, s->iOp.iStatus);
+  return GS_PENDING;
+}
+int gs_sock_from(int h, unsigned* aIp, int* aPort) {
+  if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
+  TInetAddr a = gSocks[h]->iFrom;
+  if (a.Family() == KAfInet6 && a.IsV4Mapped()) a.ConvertToV4();
+  *aIp = a.Address(); *aPort = (int)a.Port();
+  return KErrNone;
 }
 int gs_sock_take(int h, void* aDst, int aMax) {
   if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;

@@ -59,7 +59,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3).
 
 ## Commands
 
@@ -131,7 +131,7 @@ d607dec"`). gosym sets them at link time (native backend, programs that import `
 | `net`, `net/http` (TCP, UDP, DNS, listen) | native: yes (section "Networking"; needs NetworkServices). wasm: no |
 | `crypto/tls`, HTTPS | native: yes, Go's own TLS 1.3 and 1.2 (section "TLS"). Roots: `C:\etc\ssl\certs\ca-certificates.crt` |
 | HTTP/2, connection reuse | native with `nethttp = "go"` (section "HTTP/2") |
-| HTTP/3 (QUIC) | Not yet: quic-go needs unconnected UDP sockets (`net.ListenUDP`), which TinyGo's `net` lacks |
+| HTTP/3 (QUIC) | native with `nethttp = "go"` and quic-go (section "UDP and HTTP/3") |
 | Directory listing | Not yet |
 | `os.Stdin` | End of file |
 
@@ -244,6 +244,19 @@ own `net/http` (from TinyGo's GOROOT) in a second private TinyGo root (`tinygoro
 - Cost: about +300 KB (`examples/gohttp2`: 1.3 MB) and a longer first build of the root.
 - Verified in qembian 2026-12-15 (`examples/gohttp2`): `HTTP/2.0 200 OK` from public and self-hosted servers; the
   second and third request reuse the connection (76 to 324 ms, against 200 to 500 ms for a new TLS handshake).
+
+## UDP and HTTP/3 (native backend)
+
+TinyGo's `net` has only connected UDP (`DialUDP`) and no `Resolver`. gosym's private TinyGo root adds
+(`runtime/udpsock_gosym.go`, patch 4 of `runtime/tinygo-patches.sh`): `net.ListenUDP`, `ReadFrom`, `WriteTo`,
+`ReadMsgUDP`, `WriteMsgUDP` (no out-of-band data), `SetReadBuffer`/`SetWriteBuffer` (no effect) and a minimal
+`net.DefaultResolver` (`LookupNetIP`, `LookupIPAddr`, `LookupHost`: one IPv4 address). They work with a netdev that
+also has `SendTo`/`RecvFrom`, which gosym's Symbian netdev implements on `RSocket::SendTo`/`RecvFrom`.
+
+With that, [quic-go](https://github.com/quic-go/quic-go) builds and runs: `examples/gohttp3` (HTTP/3.0 to
+cloudflare-quic.com; later requests on the same QUIC connection in about 120 ms). Give quic-go a plain
+`net.PacketConn` (without `SyscallConn`, see the example): `UDPConn.SyscallConn` returns an error, which quic-go's
+optimized path treats as fatal. QUIC's TLS runs in the program (Go's `crypto/tls`), not in the phone's TLS stack.
 
 ## Speed
 

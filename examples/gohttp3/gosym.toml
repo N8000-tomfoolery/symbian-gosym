@@ -1,0 +1,10 @@
+# gosym project file (../../README.md): HTTP/3 with quic-go on the 5800 (UDP through the Symbian netdev).
+name = "gohttp3"
+uid3 = "0xe5800a99"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+console = true
+heap_mb = 64
+iap = 0
+nethttp = "go"
+version = "1.0.0"
