@@ -162,9 +162,8 @@ func (a *App) callOut(op, arg int, b, out []byte) (int, error) {
 	return r, sys.Err("ui call", r)
 }
 
-// pollEvents moves UI events to the channel (1 ms to 20 ms between polls when idle).
+// pollEvents moves UI events to the channel. Between events it waits without polling (sys.WaitEvent).
 func (a *App) pollEvents() {
-	sleep := time.Millisecond
 	for {
 		r, kind, id, index := sys.UINext()
 		if r == 1 {

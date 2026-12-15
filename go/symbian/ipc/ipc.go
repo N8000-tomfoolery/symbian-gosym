@@ -19,11 +19,11 @@ type Error = sys.Error
 
 // Common completion codes.
 const (
-	KErrNone      = 0
-	KErrNotFound  = -1
-	KErrCancel    = -3
-	KErrArgument  = -6
-	KErrEof       = -25
+	KErrNone       = 0
+	KErrNotFound   = -1
+	KErrCancel     = -3
+	KErrArgument   = -6
+	KErrEof        = -25
 	KErrPermission = -46
 )
 
@@ -119,10 +119,14 @@ func (m *Message) Read(i int) ([]byte, error) {
 }
 
 // Write puts b into the client's descriptor argument i (its length becomes len(b)).
-func (m *Message) Write(i int, b []byte) error { return sys.Err("write message", sys.MsgWrite(m.slot, i, b, 0)) }
+func (m *Message) Write(i int, b []byte) error {
+	return sys.Err("write message", sys.MsgWrite(m.slot, i, b, 0))
+}
 
 // WriteInt writes v into a client TPckgBuf<TInt> argument i (for example a TSockXfrLength).
-func (m *Message) WriteInt(i, v int) error { return sys.Err("write message", sys.MsgWriteInt(m.slot, i, v)) }
+func (m *Message) WriteInt(i, v int) error {
+	return sys.Err("write message", sys.MsgWriteInt(m.slot, i, v))
+}
 
 // ClientSID is the secure ID of the client process.
 func (m *Message) ClientSID() uint32 { return sys.MsgClientSID(m.slot) }

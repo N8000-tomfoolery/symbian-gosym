@@ -77,6 +77,8 @@ Tools: `tools/gotop` (the running gosym programs on the phone, with their metric
 | `dbg [DIR] [--session S] -- ARGS` | `sydb dbg ARGS` in that session: `bt`, `eval EXPR`, `next`, `step`, `finish`, `continue`, `break LOC`, `delete`, `detach` |
 | `clean [DIR]` | Remove `DIR/build/gosym` and the outputs |
 | `doctor` | Check GCCE, symdev, the Open C SDK tree, qembian and the nixpkgs tools |
+| `compile [DIR] [--compiler C] [-- GO-BUILD-FLAGS]` | The Go part of `build` only (native: TinyGo with gosym's patches to `app.o`; wasm: `app.c`). Needs no SDK or GCCE (section "Tests") |
+| `tinygoroot [--nethttp tinygo\|go]` | Print gosym's patched TinyGo root (made if needed), for plain `tinygo build` runs with gosym's patches |
 
 `run` and `install` use the qembian session `$QEMBIAN/build/sydb-gosym` and start it if it does not run.
 Stop it with `--stop` on the last run, or with `sydb ... --session build/sydb-gosym stop`.
@@ -322,6 +324,23 @@ wakes only when something happens.
   | two property waits | 34.3/s | 0 |
 
   Before, an idle gohttpd (IPC server and some keep-alive connections) woke the CPU about 100 times per second.
+
+## Tests
+
+`tests/run.sh [SUITE...]` runs the checks that need no S60 SDK, GCCE, 5800 ROM or phone; Nix is the only
+requirement. CI runs the same on every push and pull request (`.forgejo/workflows/ci.yaml`, the forge's `nix`
+runner). Run it before a push.
+
+| Suite | Checks |
+|---|---|
+| `lint` | `bash -n` and shellcheck (errors) of the scripts, gofmt of all Go files |
+| `unit` | `go vet` and `go test` of the packages (desktop build with the stand-ins), `go vet` of every project |
+| `compile` | `gosym compile` of every example and tool: TinyGo with gosym's patches to an ARM object, and wasm2c |
+| `host` | the wasm backend end to end on the PC: `examples/gowasm` through wasm2c and gcc, run |
+| `gcstack` | `tests/gcstack`: an HTTP/3 client and server in one process, 32-bit ARM under qemu-arm, 6 QUIC connections; fails when the heap grows more than 512 KB (patch 6). Without patch 6 it grows 1158 KB, with it 1 KB |
+
+A warm run takes about 5 minutes. Not covered (needs the SDK, GCCE or qembian with a 5800 ROM): the Symbian link,
+`package`, and running on the phone (`gosym run` of the examples, by hand).
 
 ## Speed
 

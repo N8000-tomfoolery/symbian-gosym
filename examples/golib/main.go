@@ -94,7 +94,7 @@ func testIPC() {
 	_, err = ipc.Serve("golibtest")
 	check("serve twice", err != nil, err)
 
-	c, err := ipc.Connect("golibtest", ipc.Version{1, 0, 0}, 4)
+	c, err := ipc.Connect("golibtest", ipc.Version{Major: 1}, 4)
 	check("connect", err == nil, err)
 	if err != nil {
 		return
@@ -129,7 +129,7 @@ func testIPC() {
 	check("call unknown", err != nil, err)
 	c.Close()
 
-	_, err = ipc.Connect("nosuchserver", ipc.Version{1, 0, 0}, -1)
+	_, err = ipc.Connect("nosuchserver", ipc.Version{Major: 1}, -1)
 	check("connect missing", err != nil, err)
 }
 

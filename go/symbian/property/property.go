@@ -40,7 +40,9 @@ func Define(cat, key uint32, kind Kind, public bool) error {
 func Delete(cat, key uint32) error { return sys.Err("delete property", sys.PropDelete(cat, key)) }
 
 // SetInt sets an Int property.
-func SetInt(cat, key uint32, v int) error { return sys.Err("set property", sys.PropSetInt(cat, key, v)) }
+func SetInt(cat, key uint32, v int) error {
+	return sys.Err("set property", sys.PropSetInt(cat, key, v))
+}
 
 // GetInt reads an Int property.
 func GetInt(cat, key uint32) (int, error) {

@@ -7,6 +7,8 @@
 # Commands (DIR is the Go project with gosym.toml; default: the current directory):
 #   gosym new DIR [--name N] [--uid3 0xE...] [--compiler tinygo|go|tinygo-native]   make a project
 #   gosym build [DIR] [--compiler C] [--debug] [-- GO-BUILD-FLAGS]    -> DIR/build/NAME.exe (+ NAME.debug.elf)
+#   gosym compile [DIR] [--compiler C] [-- GO-BUILD-FLAGS]            the Go part only (native: app.o, wasm: app.c); needs
+#                                                                     no SDK or GCCE (CI: tests/run.sh)
 #   gosym package [DIR] [--compiler C]                                -> DIR/build/NAME.sisx (self-signed)
 #   gosym host [DIR] [--compiler C] [-- ARGS]                         run the same C on the PC (reference)
 #   gosym run [DIR] [--session S] [--wait SEC] [--screenshot PNG] [--stop] [-- ARGS]
@@ -17,6 +19,7 @@
 #   gosym dbg [DIR] [--session S] -- DBG-ARGS                         sydb dbg in that session (bt, eval, next, ...)
 #   gosym clean [DIR]
 #   gosym doctor                                                      check the toolchain
+#   gosym tinygoroot [--nethttp tinygo|go]                            print gosym's patched TinyGo root (made if needed)
 #
 # Environment (README.md, "Requirements"):
 #   SYMDEV_ENV       a script to source that puts symdev on PATH and sets SYMDEV_GXX/SYMDEV_LD to GCCE (optional
@@ -57,11 +60,12 @@ toolchain() {   # symdev and GCCE: SYMDEV_ENV (sourced) or the environment. Sets
 
 # ---- arguments ----
 CMD=${1:-help}; shift || true
-DIR=.; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
+DIR=.; NETHTTP_OPT=tinygo; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
 if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then DIR=$1; shift; fi
 while [ $# -gt 0 ]; do
   case $1 in
     --compiler) COMPILER_OPT=$2; shift 2;;
+    --nethttp) NETHTTP_OPT=$2; shift 2;;
     --session) SESSION=$2; shift 2;;
     --wait) WAIT=$2; shift 2;;
     --screenshot) SHOT=$(readlink -f "$2"); shift 2;;
@@ -119,7 +123,7 @@ load() {
 go_to_wasm() {
   mkdir -p "$B"
   local t=$(now) go tg flags=()
-  case $CMD in build|package) flags=("${EXTRA[@]}");; esac   # host/run: EXTRA are program arguments
+  case $CMD in build|package|compile) flags=("${EXTRA[@]}");; esac   # host/run: EXTRA are program arguments
   go=$(nixpath go); [ -n "$go" ] || die "cannot get nixpkgs#go"
   if [ "$COMPILER" = tinygo ]; then
     tg=$(nixpath tinygo); [ -n "$tg" ] || die "cannot get nixpkgs#tinygo"
@@ -218,7 +222,7 @@ tinygo_root() {   # tinygo_root TINYGO_STORE_PATH GO_STORE_PATH NETHTTP -> print
 go_to_native() {
   mkdir -p "$B/native/new" "$S/src" "$S/inc" "$S/group"
   local t=$(now) go tg llvm n=$B/native flags=() ts o s
-  case $CMD in build|package) flags=("${EXTRA[@]}");; esac
+  case $CMD in build|package|compile) flags=("${EXTRA[@]}");; esac
   go=$(nixpath go); tg=$(nixpath tinygo); llvm=$(nixpath llvmPackages_20.llvm)
   [ -n "$go" ] && [ -n "$tg" ] && [ -n "$llvm" ] || die "cannot get nixpkgs#go, #tinygo or #llvmPackages_20.llvm"
   # llc must be the LLVM major version TinyGo was built with (its IR goes through it).
@@ -245,6 +249,7 @@ go_to_native() {
     say "go -> ARM (tinygo-native): $(( $(stat -c %s "$n/app.o") / 1024 )) KB object, $(( $(now) - t )) s"
   fi
   rm -rf "$n/new" "$n/app-sym.ll.new"
+  [ "$CMD" = compile ] && return   # the rest needs GCCE
   # TinyGo's ARM assembly (goroutine switch, stack scan, longjmp) and the svc stub, assembled with GCCE.
   toolchain
   ts=$tg/share/tinygo/src
@@ -473,6 +478,18 @@ build() {
   cp "$S/build/$NAME.exe" "$P/build/$NAME.exe"
   say "built $P/build/$NAME.exe ($(( $(stat -c %s "$P/build/$NAME.exe") / 1024 )) KB) in $(( $(now) - t )) s"
 }
+# The Go part of a build without the Symbian toolchain: TinyGo or Go, gosym's TinyGo patches, the svc rewrite and
+# llc (native), or wasm2c (wasm). What CI can check without the S60 SDK and GCCE.
+compile() {
+  load
+  if [ "$BACKEND" = native ]; then go_to_native; else go_to_wasm; wasm_to_c; fi
+  say "compiled $NAME ($COMPILER): the Go part; not linked (gosym build does that with the SDK)"
+}
+tinygoroot() {
+  case $NETHTTP_OPT in tinygo|go) ;; *) die "--nethttp must be tinygo or go";; esac
+  local go tg; go=$(nixpath go); tg=$(nixpath tinygo); [ -n "$go" ] && [ -n "$tg" ] || die "cannot get nixpkgs#go or #tinygo"
+  tinygo_root "$tg" "$go" "$NETHTTP_OPT"
+}
 package() {
   build
   (cd "$S" && env -u LD_LIBRARY_PATH symdev package --offline)
@@ -644,7 +661,7 @@ doctor() {
 
 case $CMD in
   new) new;; build) build;; package) package;; host) host;; run) run;; install) install;; metrics) metrics;; debug) debug;; dbg) dbg;;
-  clean) clean;; doctor) doctor;;
-  help|-h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//';;
+  clean) clean;; doctor) doctor;; compile) compile;; tinygoroot) tinygoroot;;
+  help|-h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//';;
   *) die "unknown command $CMD (gosym help)";;
 esac

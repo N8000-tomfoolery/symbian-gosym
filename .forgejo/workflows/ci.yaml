@@ -1,0 +1,53 @@
+# gosym CI: everything tests/run.sh checks without the S60 SDK, GCCE, a 5800 ROM or a phone (README "Tests").
+#
+# Runs on the `nix` runner (a host runner: steps run directly on the runner's machine with Nix on PATH; tools come
+# from nixpkgs through tests/run.sh, as the gosym script gets them). The runner keeps ~/.cache/gosym (the patched
+# TinyGo roots) and the Go module cache between runs, so a warm run takes about 5 minutes; the first one longer.
+#
+# No `uses:`: the checkout is a plain git fetch with the job's own token, so the workflow needs nothing from outside
+# the forge. Event values reach the script through `env:` only, never as `${{ }}` inside it (script injection).
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+# One run per ref, newest wins; a push to main is kept (it is a record, not a draft).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    runs-on: nix
+    timeout-minutes: 50
+    steps:
+      - name: Check out
+        env:
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf src && git init -q src && cd src
+          git -c "http.extraHeader=Authorization: token $TOKEN" fetch -q --depth 1 "$SERVER/$REPO.git" "$REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%h %s'
+
+      - name: Lint (bash -n, shellcheck, gofmt)
+        run: cd src && tests/run.sh lint
+
+      - name: Unit (go vet, go test)
+        run: cd src && tests/run.sh unit
+
+      - name: Compile every project (TinyGo with gosym's patches, wasm2c)
+        run: cd src && tests/run.sh compile
+
+      - name: wasm backend on the PC (gowasm through wasm2c and gcc)
+        run: cd src && tests/run.sh host
+
+      - name: GC regression test under qemu-arm (patch 6)
+        run: cd src && tests/run.sh gcstack
