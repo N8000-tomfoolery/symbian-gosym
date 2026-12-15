@@ -193,6 +193,7 @@ int gs_net_iap(void) { return gConnUp ? gIap : 0; }
 // DNS: start, poll GS_H_DNS, then gs_dns_addr() gives the IPv4 address (host byte order).
 int gs_dns_start(const char* aName, int aLen) {
   if (!gConnUp) return KErrNotReady;
+  if (gDnsOp.iPending) return KErrInUse;            // one lookup at a time (Go serializes; never panic)
   if (!gDnsOpen) {
     TInt err = gDns.Open(gSs, KAfInet, KProtocolInetUdp, gConn);
     if (err != KErrNone) return err;

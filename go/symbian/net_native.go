@@ -40,6 +40,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -120,7 +121,14 @@ func IAP() int { return int(C.gs_net_iap()) }
 
 // NetUp starts the connection now (with the access point query if no IAP is set) and returns its IAP. Network
 // calls do this on their own; call it to choose when the query appears.
+// One connection start and one DNS lookup at a time: net.cpp has one RConnection and one RHostResolver, and a
+// second request on a busy resolver panics the program (ESock_client 15, ETwice). Go's net/http resolves hosts
+// from several goroutines at once.
+var netUpMu, dnsMu sync.Mutex
+
 func NetUp() (int, error) {
+	netUpMu.Lock()
+	defer netUpMu.Unlock()
 	iap := iapChoice
 	if iap < 0 {
 		iap = int(C.gs_net_default_iap())
@@ -211,6 +219,8 @@ func (netdev) GetHostByName(name string) (netip.Addr, error) {
 	if len(name) == 0 {
 		return netip.Addr{}, errors.New("symbian: empty host name")
 	}
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
 	r := int(C.gs_dns_start((*C.char)(unsafe.Pointer(unsafe.StringData(name))), C.int(len(name))))
 	if _, err := run("lookup "+name, hDNS, r, time.Time{}); err != nil {
 		return netip.Addr{}, err
