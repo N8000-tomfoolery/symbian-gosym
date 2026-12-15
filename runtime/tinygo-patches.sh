@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # gosym: changes to TinyGo's sources in gosym's private TinyGo root (the gosym script, tinygo_root).
-#   tinygo-patches.sh ROOT_SRC GOROOT GOSYM_RUNTIME
+#   tinygo-patches.sh ROOT_SRC GOROOT GOSYM_RUNTIME [NETHTTP]
 # ROOT_SRC is a symlink copy of TinyGo's src; a patched file is first made a real file. Each patch checks that it
 # applied, so a TinyGo update that moves the code fails the build instead of silently losing the patch.
 set -euo pipefail
-src=$1 goroot=$2 rt=$3
+src=$1 goroot=$2 rt=$3 nethttp=${4:-tinygo}
 fail() { echo "tinygo-patches.sh: $*" >&2; exit 1; }
 own() { cp --remove-destination "$(readlink -f "$1")" "$1"; chmod u+w "$1"; }
 
@@ -12,7 +12,7 @@ own() { cp --remove-destination "$(readlink -f "$1")" "$1"; chmod u+w "$1"; }
 #    treats a directory symlink as a file. cache.go needs sync.Map.CompareAndSwap, which TinyGo lacks.
 rm -rf "$src/crypto/tls"
 cp -rs "$goroot/src/crypto/tls" "$src/crypto/tls"
-chmod u+w "$src/crypto/tls"
+chmod -R u+w "$src/crypto/tls"   # cp -rs keeps the store's read-only directories
 rm "$src/crypto/tls/cache.go"
 cp "$rt/tls-cache.go" "$src/crypto/tls/cache.go"
 
@@ -31,3 +31,13 @@ perl -0pi -e 's{(func taskExit\(\) \{\n(?:\s*//[^\n]*\n)*)(\tPause\(\))}{$1\tif 
 printf '\n// gosym: the list of all live goroutines (head), for gdb.\nvar allTasks *Task\n' >> "$f"
 grep -q 'allTasks = t$' "$f" || fail "task_stack.go: start() not found"
 grep -q 'allTasks = t.AllNext' "$f" || fail "task_stack.go: taskExit() not found"
+
+# 3. nethttp = "go" (gosym.toml): Go's own net/http instead of TinyGo's reduced copy. TinyGo's lacks HTTP/2 (no
+#    h2_bundle.go) and much of http.Transport (golang.org/x/net/http2 does not build against it). Go's runs on
+#    TinyGo's netdev net package; it needs concurrent send and receive on a socket (runtime/net.cpp has them).
+if [ "$nethttp" = go ]; then
+  rm -rf "$src/net/http"
+  cp -rs "$goroot/src/net/http" "$src/net/http"
+  chmod -R u+w "$src/net/http"
+  [ -e "$src/net/http/h2_bundle.go" ] || fail "net/http: h2_bundle.go missing in $goroot"
+fi

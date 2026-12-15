@@ -1,4 +1,4 @@
-# gosym project file. See gosym/README.md in the symbian-5800 repository.
+# gosym project file. See README.md of symbian-gosym (section "gosym.toml").
 name = "@NAME@"            # EXE and package name (lower case, no spaces)
 uid3 = "@UID3@"            # unprotected range 0xE0000000..0xEFFFFFFF, unique per app
 compiler = "@COMPILER@"    # tinygo-native (fastest, files), tinygo (wasm) or go (wasm, full Go runtime, ~3 min build)
@@ -6,4 +6,5 @@ capabilities = []          # user capabilities only, e.g. ["NetworkServices"]
 console = true             # text console window on the phone
 heap_mb = 64               # maximum heap (the wasm linear memory lives in it)
 iap = 0                    # native networking: access point id, 0 = ask (needs capabilities = ["NetworkServices"])
+nethttp = "tinygo"         # native: tinygo (small) or go (Go's own net/http: HTTP/2, full http.Transport; ~+300 KB)
 version = "1.0.0"

@@ -59,7 +59,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2).
 
 ## Commands
 
@@ -90,6 +90,7 @@ capabilities = []         # user capabilities only, e.g. ["NetworkServices"]
 console = true            # text console window on the phone
 heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap)
 iap = 0                   # native networking: access point id; 0 = the phone asks at the first network use
+nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (Go's own: HTTP/2; section "HTTP/2")
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
@@ -125,6 +126,8 @@ Recommendation: `tinygo-native`, unless the program needs a package that TinyGo 
 | Files (`os.Open`, `ReadFile`, `WriteFile`, `Stat`, `Remove`, `Mkdir`) | native: yes, through Open C (paths like `E:/dir/file`). wasm: not yet (`function not implemented`) |
 | `net`, `net/http` (TCP, UDP, DNS, listen) | native: yes (section "Networking"; needs NetworkServices). wasm: no |
 | `crypto/tls`, HTTPS | native: yes, Go's own TLS 1.3 and 1.2 (section "TLS"). Roots: `C:\etc\ssl\certs\ca-certificates.crt` |
+| HTTP/2, connection reuse | native with `nethttp = "go"` (section "HTTP/2") |
+| HTTP/3 (QUIC) | Not yet: quic-go needs unconnected UDP sockets (`net.ListenUDP`), which TinyGo's `net` lacks |
 | Directory listing | Not yet |
 | `os.Stdin` | End of file |
 
@@ -222,6 +225,21 @@ certificates). `crypto/x509` and the primitives are the standard ones already. `
   servers, and `http.Get("https://example.com/")` = 200 OK. In-memory test (client + server in one program): TLS 1.3
   handshake 168 ms, TLS 1.2 29 to 39 ms, ChaCha20-Poly1305 16 to 28 MB/s, AES-128-GCM 6.5 MB/s (QEMU, not the phone).
 - Size: a program with `crypto/tls` or `net/http` is about 1 MB.
+
+## HTTP/2 (native backend, nethttp = "go")
+
+TinyGo's `net/http` is a reduced copy: no HTTP/2 (`h2_bundle.go` removed) and a smaller `http.Transport`
+(`golang.org/x/net/http2` does not build against it). With `nethttp = "go"` in `gosym.toml`, gosym builds against Go's
+own `net/http` (from TinyGo's GOROOT) in a second private TinyGo root (`tinygoroot-*-nethttp-go-*`;
+`runtime/tinygo-patches.sh`, patch 3). It runs on TinyGo's `net` package and the Symbian netdev.
+
+- The standard `http.Client` then negotiates HTTP/2 (ALPN `h2`) over Go's TLS, keeps connections alive and reuses
+  them, and multiplexes requests to one host over one connection.
+- Go's `net/http` sends and receives on a connection at the same time (a read loop and a write loop). The netdev
+  has separate send and receive operations per socket for this (`runtime/net.cpp`).
+- Cost: about +300 KB (`examples/gohttp2`: 1.3 MB) and a longer first build of the root.
+- Verified in qembian 2026-12-15 (`examples/gohttp2`): `HTTP/2.0 200 OK` from public and self-hosted servers; the
+  second and third request reuse the connection (76 to 324 ms, against 200 to 500 ms for a new TLS handshake).
 
 ## Speed
 

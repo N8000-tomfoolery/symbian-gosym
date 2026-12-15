@@ -90,6 +90,8 @@ load() {
   CAPS_RAW=$(cfg capabilities "[]"); CONSOLE=$(cfg console true); HEAP_MB=$(cfg heap_mb 64); VERSION=$(cfg version 1.0.0)
   IAP=$(cfg iap 0); [[ $IAP =~ ^[0-9]+$ ]] || die "iap must be a number (0 = ask)"
   DEBUG=$(cfg debug false); [ -n "$DEBUG_OPT" ] && DEBUG=$DEBUG_OPT
+  NETHTTP=$(cfg nethttp tinygo)   # native: tinygo (TinyGo's reduced net/http) or go (Go's own, with HTTP/2)
+  case $NETHTTP in tinygo|go) ;; *) die "nethttp must be tinygo or go (got '$NETHTTP')";; esac
   # Own Symbian C/C++ files of the project (paths relative to it; keep them out of the Go package directory, for
   # example in symbian/) and extra libraries. Headers next to a source file are copied too.
   XSRC=$(cfg sources "[]" | tr -d '[]",' | xargs); XLIBS=$(cfg libraries "[]" | tr -d '[]",' | xargs)
@@ -100,6 +102,7 @@ load() {
     tinygo-native) BACKEND=native;;
     *) die "compiler must be tinygo, go or tinygo-native";;
   esac
+  [ "$NETHTTP" = go ] && [ "$BACKEND" != native ] && say "nethttp = \"go\" applies to tinygo-native only (ignored)"
   CAPS=$(echo "$CAPS_RAW" | tr -d '[]",' | xargs)
   B=$P/build/gosym; S=$B/sym
 }
@@ -175,16 +178,17 @@ TINYGO_NATIVE_FLAGS=(-gc=conservative -scheduler=tasks -tags gosym_native)   # +
 # gosym's private TINYGOROOT: symlinks to TinyGo's, with the changes of runtime/tinygo-patches.sh (Go's real
 # crypto/tls instead of TinyGo's netdev stub; a list of all goroutines for gdb). The directory name carries a hash
 # of the patches, so a changed patch makes a new root.
-tinygo_root() {   # tinygo_root TINYGO_STORE_PATH GO_STORE_PATH -> prints the root
-  local tg=$1 go=$2 goroot root h
+tinygo_root() {   # tinygo_root TINYGO_STORE_PATH GO_STORE_PATH NETHTTP -> prints the root
+  local tg=$1 go=$2 variant=nethttp-$3 goroot root h
   goroot=$(PATH=$tg/bin:$go/bin:$PATH tinygo env GOROOT) || die "tinygo env GOROOT failed"
-  h=$(cat "$G/runtime/tinygo-patches.sh" "$G/runtime/tls-cache.go" | sha256sum | cut -c1-8)
-  root=${XDG_CACHE_HOME:-$HOME/.cache}/gosym/tinygoroot-$(basename "$tg")-$h
+  h=$( (cat "$G/runtime/tinygo-patches.sh" "$G/runtime/tls-cache.go"; echo "$variant") | sha256sum | cut -c1-8)
+  root=${XDG_CACHE_HOME:-$HOME/.cache}/gosym/tinygoroot-$(basename "$tg")-$variant-$h
   if [ ! -f "$root/.complete" ]; then
+    [ -e "$root" ] && chmod -R u+w "$root"   # cp -rs keeps the store's read-only directories
     rm -rf "$root"; mkdir -p "$root"
     ln -s "$tg/share/tinygo/lib" "$root/lib"; ln -s "$tg/share/tinygo/targets" "$root/targets"
     cp -rs "$tg/share/tinygo/src" "$root/src"; chmod -R u+w "$root/src"
-    "$G/runtime/tinygo-patches.sh" "$root/src" "$goroot" "$G/runtime" || die "patching the TinyGo root failed"
+    "$G/runtime/tinygo-patches.sh" "$root/src" "$goroot" "$G/runtime" "${variant#nethttp-}" || die "patching the TinyGo root failed"
     touch "$root/.complete"
   fi
   echo "$root"
@@ -199,7 +203,7 @@ go_to_native() {
   PATH=$tg/bin:$go/bin:$PATH tinygo version | grep -q 'LLVM version 20\.' \
     || die "TinyGo is not on LLVM 20: change llvmPackages_20 in gosym to match 'tinygo version'"
   # armv5-unknown-linux-musleabi: soft float, the Symbian EABI. Own GC and cooperative goroutines (no threads).
-  local tgroot; tgroot=$(tinygo_root "$tg" "$go")
+  local tgroot; tgroot=$(tinygo_root "$tg" "$go" "$NETHTTP")
   # debug = true: keep DWARF (gdb through sydb dbg, section "Debugging" of README.md) and optimise less.
   local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
   (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 \

@@ -1,0 +1,10 @@
+# gosym project file (../../README.md): Go's own net/http with HTTP/2 and connection reuse on the 5800.
+name = "gohttp2"
+uid3 = "0xe5800a98"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+console = true
+heap_mb = 64
+iap = 0
+nethttp = "go"
+version = "1.0.0"
