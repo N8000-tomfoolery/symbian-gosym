@@ -94,6 +94,8 @@ load() {
   DEBUG=$(cfg debug false); [ -n "$DEBUG_OPT" ] && DEBUG=$DEBUG_OPT
   NETHTTP=$(cfg nethttp tinygo)   # native: tinygo (TinyGo's reduced net/http) or go (Go's own, with HTTP/2)
   case $NETHTTP in tinygo|go) ;; *) die "nethttp must be tinygo or go (got '$NETHTTP')";; esac
+  GC_MODE=$(cfg gc conservative)   # native: TinyGo's GC, conservative or precise (README: "Memory")
+  case $GC_MODE in conservative|precise) ;; *) die "gc must be conservative or precise (got '$GC_MODE')";; esac
   # Own Symbian C/C++ files of the project (paths relative to it; keep them out of the Go package directory, for
   # example in symbian/) and extra libraries. Headers next to a source file are copied too.
   XSRC=$(cfg sources "[]" | tr -d '[]",' | xargs); XLIBS=$(cfg libraries "[]" | tr -d '[]",' | xargs)
@@ -180,7 +182,7 @@ EOF
   put "$t/gosym-config.h" "$S/inc/gosym-config.h"
 }
 # ---- native backend: TinyGo -> ARM object (no wasm) ----
-TINYGO_NATIVE_FLAGS=(-gc=conservative -scheduler=tasks -tags gosym_native)   # + -opt/-no-debug per DEBUG
+TINYGO_NATIVE_FLAGS=(-scheduler=tasks -tags gosym_native)   # + -gc per gosym.toml, -opt/-no-debug per DEBUG
 # The toolchain into the program (gosym/symbian: GoVersion, TinyGoVersion, LLVMVersion, GosymVersion; see
 # symbian.Toolchain), for programs that import gosym/symbian. Values without spaces: -X takes no quoting here.
 build_info_ldflags() {   # build_info_ldflags TINYGO_STORE_PATH GO_STORE_PATH -> "-ldflags=..." or nothing
@@ -227,7 +229,7 @@ go_to_native() {
   local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
   local bi; bi=$(build_info_ldflags "$tg" "$go")
   (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 \
-    tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${dbg[@]}" ${bi:+"$bi"} \
+    tinygo build "${TINYGO_NATIVE_FLAGS[@]}" -gc="$GC_MODE" "${dbg[@]}" ${bi:+"$bi"} \
       -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
   # Go's syscall package makes raw Linux system calls ("svc #0"). On Symbian svc is a Symbian kernel call:
   # send each one to native_svc.S -> gosym_linux_syscall() in native.c instead.

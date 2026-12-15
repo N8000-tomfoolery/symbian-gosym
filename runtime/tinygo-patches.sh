@@ -62,3 +62,48 @@ perl -0pi -e 's{func NumGoroutine\(\) int \{\n\treturn 1\n\}}{func NumGoroutine(
 perl -0pi -e 's{\Apackage runtime\n}{package runtime\n\nimport "internal/task"\n}' "$f"
 grep -q 'return task.NumTasks()' "$f" || fail "runtime/debug.go: NumGoroutine not patched"
 
+
+# 6. Goroutine stacks and the GC (gosym leak hunt 2026-12-15, README "Memory"). TinyGo allocates a goroutine stack as
+#    a heap object without layout and marks it as a whole: every word of all 64 KB is a possible pointer, also the
+#    stale area below the stack pointer, and the whole stack of an ended goroutine that something still points to.
+#    On 32 bits random data (TLS, QUIC) and big tables in .data hit the small heap often; old frames then keep old
+#    connections and other dead stacks alive, and memory grows with every goroutine (HTTP/3: about 1 MB per
+#    connection). With gc = "precise": stacks are pointer-free objects and the runtime scans only the part in use
+#    of live goroutines (current: from the stack pointer; paused: from the saved one). Any GC: the stack of an
+#    ending goroutine is cleared below its last frames.
+f=$src/internal/task/task_stack.go
+perl -0pi -e 's{\tstack := runtime_alloc\(stackSize, nil\)}{\t// gosym: pointer-free (precise GC layout 3); runtime/gc_stack_raw.go scans the part in use.\n\tstack := runtime_alloc(stackSize, unsafe.Pointer(uintptr(3)))}' "$f"
+perl -0pi -e 's{(\t\tif t\.AllNext != nil \{\n\t\t\tt\.AllNext\.AllPrev = t\.AllPrev\n\t\t\}\n)(\t\}\n\tPause\(\))}{$1\t\tclearDeadStack(t)\n$2}' "$f"
+cat >> "$f" <<'EOF'
+
+// gosym: for the GC (runtime/gc_stack_raw.go): the list of live goroutines, a goroutine's saved stack pointer and
+// the start of its stack (the canary).
+func AllTasksHead() *Task { return allTasks }
+
+func (t *Task) StackInUse() (sp, start uintptr) {
+	return t.state.sp, uintptr(unsafe.Pointer(t.state.canaryPtr))
+}
+
+//go:linkname getCurrentStackPointer runtime.getCurrentStackPointer
+func getCurrentStackPointer() uintptr
+
+// gosym: clear the stack of an ending goroutine below its last frames (taskExit and its caller), so that the stack
+// keeps nothing alive if something still points to it (with the conservative GC it is scanned word by word).
+func clearDeadStack(t *Task) {
+	lo := uintptr(unsafe.Pointer(t.state.canaryPtr)) + unsafe.Sizeof(uintptr(0)) // keep the canary
+	hi := getCurrentStackPointer() - 256                                       // a margin below our frames
+	for p := lo; p < hi; p += unsafe.Sizeof(uintptr(0)) {
+		*(*uintptr)(unsafe.Pointer(p)) = 0
+	}
+}
+EOF
+grep -q 'runtime_alloc(stackSize, unsafe.Pointer(uintptr(3)))' "$f" || fail "task_stack.go: stack allocation not patched"
+grep -q '^		clearDeadStack(t)$' "$f" || fail "task_stack.go: taskExit not patched"
+f=$src/runtime/gc_blocks.go
+own "$f"
+perl -0pi -e 's{func markCurrentGoroutineStack\(sp uintptr\) \{\n(?:\t//[^\n]*\n)*\tmarkRoot\(0, sp\)\n\}}{func markCurrentGoroutineStack(sp uintptr) {\n\t// gosym: keep the stack object alive and scan only the part in use (goroutine stacks are pointer-free).\n\tmarkRoot(0, sp)\n\tif isOnHeap(sp) {\n\t\tmarkRoots(sp, gosymObjectEnd(sp))\n\t}\n}\n\n// gosymObjectEnd is the end address of the heap object that contains addr.\nfunc gosymObjectEnd(addr uintptr) uintptr {\n\treturn blockFromAddr(addr).findNext().address()\n}}' "$f"
+grep -q 'func gosymObjectEnd' "$f" || fail "gc_blocks.go: markCurrentGoroutineStack not patched"
+f=$src/runtime/gc_stack_raw.go
+own "$f"
+perl -0pi -e 's{(\t// Scan the current stack, and all current registers\.\n\tscanCurrentStack\(\)\n)}{$1\n\t// gosym: the stacks of paused goroutines, from their saved stack pointer up (pointer-free stack objects).\n\tfor t := task.AllTasksHead(); t != nil; t = t.AllNext {\n\t\tif t == task.Current() {\n\t\t\tcontinue\n\t\t}\n\t\tsp, start := t.StackInUse()\n\t\tif sp == 0 || !isOnHeap(start) {\n\t\t\tcontinue\n\t\t}\n\t\tmarkRoot(0, start)\n\t\tmarkRoots(sp, gosymObjectEnd(start))\n\t}\n}' "$f"
+grep -q 'task.AllTasksHead()' "$f" || fail "gc_stack_raw.go: markStack not patched"
