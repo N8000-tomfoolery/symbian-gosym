@@ -42,10 +42,11 @@ import (
 	"io"
 	"net/netip"
 	"os"
-	"runtime"
 	"sync"
 	"time"
 	"unsafe"
+
+	"gosym/symbian/internal/sys"
 
 	_ "net" // the netdev is registered in package net (useNetdev below)
 )
@@ -55,7 +56,6 @@ const (
 	hConn     = -1
 	hDNS      = -2
 	sendChunk = 8192
-	pollMs    = 10
 )
 
 // Error is a Symbian error code from the network stack.
@@ -156,7 +156,7 @@ const txHandle = 0x10000
 // wait polls handle h until its operation ends or the deadline passes.
 func wait(h int, deadline time.Time) (int, error) {
 	for {
-		r := int(C.gs_net_poll(C.int(h), pollMs))
+		r := int(C.gs_net_poll(C.int(h), 0))
 		if r != opPending {
 			return r, nil
 		}
@@ -164,7 +164,7 @@ func wait(h int, deadline time.Time) (int, error) {
 			C.gs_net_cancel(C.int(h))
 			return 0, os.ErrDeadlineExceeded
 		}
-		runtime.Gosched()
+		sys.WaitEvent(deadline, nil) // until a request of this program completes (TinyGo patch 7)
 	}
 }
 

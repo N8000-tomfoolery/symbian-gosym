@@ -25,3 +25,6 @@ func Log(msg string) {
 
 // Ticks returns the phone's millisecond tick counter.
 func Ticks() uint32 { return sysTicks() }
+
+// Wakeups is counted by the native backend only (0 here).
+func Wakeups() uint32 { return 0 }

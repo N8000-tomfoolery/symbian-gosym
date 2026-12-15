@@ -85,6 +85,21 @@ static TOp* OpFor(TInt h) {
 }
 static void Begin(TOp& aOp, TOpKind aKind) { aOp.iKind = aKind; aOp.iPending = ETrue; aOp.iConsumed = EFalse; }
 
+extern "C" { extern volatile unsigned gs_wakeup_count; }   // e32glue.cpp
+
+// For the event wait (symrt.cpp, gs_idle_wait): one signal was taken from the thread's request semaphore; if an
+// operation here has completed and its signal is not yet taken, mark it taken (its owner then does not wait for it).
+static TBool TakeOne(TOp& aOp) {
+  if (aOp.iPending && !aOp.iConsumed && aOp.iStatus != KRequestPending) { aOp.iConsumed = ETrue; return ETrue; }
+  return EFalse;
+}
+extern "C" int gs_net_take_signal(void) {
+  if (TakeOne(gConnOp) || TakeOne(gDnsOp)) return 1;
+  for (TInt i = 0; i < KMaxSocks; i++)
+    if (gSocks[i] && (TakeOne(gSocks[i]->iOp) || TakeOne(gSocks[i]->iTx))) return 1;
+  return 0;
+}
+
 // Wait at most aMs for aOp. Returns ETrue when it has completed (its signal taken).
 static TBool Wait(TOp& aOp, TInt aMs) {
   if (aOp.iStatus == KRequestPending && aMs > 0) {
@@ -98,6 +113,7 @@ static TBool Wait(TOp& aOp, TInt aMs) {
       TInt stray = 0;
       for (;;) {
         User::WaitForAnyRequest();
+        gs_wakeup_count++;
         if (aOp.iStatus != KRequestPending) { aOp.iConsumed = ETrue; break; }
         if (ts != KRequestPending) break;               // the timer's signal
         TInt err;

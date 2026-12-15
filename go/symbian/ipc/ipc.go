@@ -68,7 +68,6 @@ func (s *Server) Events() <-chan Event { return s.events }
 
 // pump moves events from the runtime's queue to the channel. Idle, it polls with sleeps from 1 to 50 ms.
 func (s *Server) pump() {
-	sleep := time.Millisecond
 	for {
 		r, ses, fn, slot := sys.SrvNext(s.id)
 		if r == 1 {
@@ -80,13 +79,9 @@ func (s *Server) pump() {
 			default:
 				s.events <- Event{Kind: Request, Session: ses, Msg: &Message{slot: slot, Function: fn, Session: ses}}
 			}
-			sleep = time.Millisecond
 			continue
 		}
-		time.Sleep(sleep)
-		if sleep < 50*time.Millisecond {
-			sleep *= 2
-		}
+		sys.WaitEvent(time.Time{}, nil) // the server thread wakes the Go thread for each queued event
 	}
 }
 

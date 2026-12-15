@@ -17,6 +17,20 @@ extern "C" {
 const int GS_PENDING = -1000000;
 }
 
+// ---- waking the Go thread (from the server thread and the UI main thread) ----
+
+extern TThreadId gGsWorkerId;                // e32glue.cpp
+static volatile TInt gWakeTokens = 0;        // wakes sent and not yet taken by gs_idle_wait
+
+// Called from another thread of the process: one signal on the Go thread's request semaphore, counted as a token so
+// that the event wait knows whose signal it is.
+void GsWakeWorker() {
+  User::LockedInc((TInt&)gWakeTokens);
+  RThread w;
+  if (w.Open(gGsWorkerId) == KErrNone) { w.RequestSignal(); w.Close(); }
+  else User::LockedDec((TInt&)gWakeTokens);
+}
+
 // ---- asynchronous requests ----
 
 const TInt KMaxReqs = 64;
@@ -26,6 +40,8 @@ struct TReq {
   TReqKind iKind;
   TRequestStatus iStatus;
   TBool iDone;
+  TBool iConsumed;     // its signal was taken (by gs_req_poll or by the event wait)
+  TBool iReleased;     // Go released it while it ran: free it when it completes
   TInt iResult;
   TPtrC8* iIn[4];      // input descriptors of an IPC call (kept until it completes)
   TPtr8* iOut[4];      // output descriptors of an IPC call
@@ -37,7 +53,7 @@ static TInt ReqAlloc(TReqKind aKind) {
   for (TInt i = 0; i < KMaxReqs; i++)
     if (gReq[i].iKind == EReqFree) {
       TReq& r = gReq[i];
-      r.iKind = aKind; r.iDone = EFalse; r.iResult = 0; r.iProp = -1;
+      r.iKind = aKind; r.iDone = EFalse; r.iConsumed = EFalse; r.iReleased = EFalse; r.iResult = 0; r.iProp = -1;
       for (TInt k = 0; k < 4; k++) { r.iIn[k] = NULL; r.iOut[k] = NULL; }
       return i;
     }
@@ -59,7 +75,7 @@ int gs_req_poll(int id) {
   TReq& r = gReq[id];
   if (r.iDone) return r.iResult;
   if (r.iStatus == KRequestPending) return GS_PENDING;
-  User::WaitForRequest(r.iStatus);           // take its signal (completed, so no wait)
+  if (!r.iConsumed) { User::WaitForRequest(r.iStatus); r.iConsumed = ETrue; }   // take its signal (no wait)
   r.iDone = ETrue; r.iResult = r.iStatus.Int();
   return r.iResult;
 }
@@ -71,8 +87,8 @@ int gs_req_outlen(int id, int i) {
 void gs_req_release(int id) {
   if (!ReqValid(id)) return;
   TReq& r = gReq[id];
-  if (!r.iDone && r.iStatus == KRequestPending) return;   // still running: release it after it completes
-  if (!r.iDone) User::WaitForRequest(r.iStatus);
+  if (!r.iDone && r.iStatus == KRequestPending) { r.iReleased = ETrue; return; }   // freed when it completes
+  if (!r.iDone && !r.iConsumed) User::WaitForRequest(r.iStatus);
   for (TInt k = 0; k < 4; k++) { delete r.iIn[k]; delete r.iOut[k]; r.iIn[k] = NULL; r.iOut[k] = NULL; }
   r.iKind = EReqFree;
 }
@@ -177,6 +193,7 @@ static void Push(TInt aSrv, TInt aSession, TInt aFn, TInt aSlot) {
     q.iCount++;
   }
   gLock.Signal();
+  GsWakeWorker();   // the server thread: wake the Go thread (gs_idle_wait)
 }
 
 class CGsSession : public CSession2 {
@@ -452,6 +469,76 @@ int gs_proc_list(void* buf, int max) {
     n++;
   }
   return n;
+}
+
+}  // extern "C"
+
+// ---- the event wait: the Go scheduler's idle hook (runtime/events_gosym.go) ----
+//
+// When no goroutine can run, TinyGo's scheduler calls gs_idle_wait instead of sleeping: it blocks on the thread's
+// request semaphore until a request completes, another thread wakes it, or the scheduler's next timer is due. Every
+// signal is accounted for (Classify): a completed request of the tables here or in net.cpp is marked as taken (its
+// owner then does not wait for the signal again), a wake token is taken, or a ready active object runs (CSecureSocket
+// and ssl.dll). Signals are interchangeable, so only the count has to match.
+
+extern "C" { extern volatile unsigned gs_wakeup_count; int gs_net_take_signal(void); void gs_sleep_ns(unsigned long long); }
+
+static RTimer gIdleTimer;
+static TBool gIdleTimerMade = EFalse, gIdleTimerArmed = EFalse;
+static TRequestStatus gIdleTs;
+static TInt gOrphans = 0;
+
+static TBool ReqTakeSignal() {
+  for (TInt i = 0; i < KMaxReqs; i++) {
+    TReq& r = gReq[i];
+    if (r.iKind == EReqFree || r.iDone || r.iConsumed || r.iStatus == KRequestPending) continue;
+    r.iConsumed = ETrue;
+    if (r.iReleased) {   // Go no longer waits for it
+      for (TInt k = 0; k < 4; k++) { delete r.iIn[k]; delete r.iOut[k]; r.iIn[k] = NULL; r.iOut[k] = NULL; }
+      r.iKind = EReqFree;
+    }
+    return ETrue;
+  }
+  return EFalse;
+}
+
+// One signal was taken. Returns 1 for an event (goroutines that wait should look again), 0 for the idle timer.
+static TInt Classify() {
+  if (gIdleTimerArmed && gIdleTs != KRequestPending) { gIdleTimerArmed = EFalse; return 0; }
+  if (gs_net_take_signal() || ReqTakeSignal()) return 1;
+  if (gWakeTokens > 0) { User::LockedDec((TInt&)gWakeTokens); return 1; }
+  TInt err;
+  if (CActiveScheduler::Current() && CActiveScheduler::RunIfReady(err, CActive::EPriorityIdle)) return 1;
+  gOrphans++;
+  if ((gOrphans & (gOrphans - 1)) == 0) RDebug::Printf("gosym: %d signal(s) of unknown requests", gOrphans);
+  return 1;
+}
+
+extern "C" {
+
+// 1 when the thread has signals that gs_idle_wait(0) would take.
+int gs_events_pending(void) { return RThread().RequestCount() > 0; }
+
+// us < 0: wait for an event; 0: only take the signals that are there; > 0: wait at most us microseconds.
+// Returns 1 when an event came (not only the timeout).
+int gs_idle_wait(long long us) {
+  TInt ev = 0;
+  if (RThread().RequestCount() <= 0 && us != 0) {
+    if (us > 0) {
+      if (!gIdleTimerMade) {
+        if (gIdleTimer.CreateLocal() != KErrNone) { gs_sleep_ns((unsigned long long)us * 1000ull); return 0; }
+        gIdleTimerMade = ETrue;
+      }
+      gIdleTimer.HighRes(gIdleTs, us > 2000000000LL ? 2000000000 : (TInt)us);
+      gIdleTimerArmed = ETrue;
+    }
+    User::WaitForAnyRequest();
+    gs_wakeup_count++;
+    ev |= Classify();
+  }
+  while (RThread().RequestCount() > 0) { User::WaitForAnyRequest(); ev |= Classify(); }
+  if (gIdleTimerArmed) { gIdleTimer.Cancel(); User::WaitForRequest(gIdleTs); gIdleTimerArmed = EFalse; }
+  return ev;
 }
 
 }  // extern "C"

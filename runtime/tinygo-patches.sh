@@ -107,3 +107,17 @@ f=$src/runtime/gc_stack_raw.go
 own "$f"
 perl -0pi -e 's{(\t// Scan the current stack, and all current registers\.\n\tscanCurrentStack\(\)\n)}{$1\n\t// gosym: the stacks of paused goroutines, from their saved stack pointer up (pointer-free stack objects).\n\tfor t := task.AllTasksHead(); t != nil; t = t.AllNext {\n\t\tif t == task.Current() {\n\t\t\tcontinue\n\t\t}\n\t\tsp, start := t.StackInUse()\n\t\tif sp == 0 || !isOnHeap(start) {\n\t\t\tcontinue\n\t\t}\n\t\tmarkRoot(0, start)\n\t\tmarkRoots(sp, gosymObjectEnd(start))\n\t}\n}' "$f"
 grep -q 'task.AllTasksHead()' "$f" || fail "gc_stack_raw.go: markStack not patched"
+
+# 7. Waiting for Symbian events without polling (README "Waiting"). When no goroutine can run, the scheduler blocks in
+#    gs_idle_wait (runtime/symrt.cpp) on the thread's request semaphore instead of sleeping until the next timer, as
+#    long as goroutines wait for events (runtime/events_gosym.go); between task switches it takes pending signals.
+cp "$rt/events_gosym.go" "$src/runtime/events_gosym.go"
+cp "$rt/events_other.go" "$src/runtime/events_other.go"
+f=$src/runtime/scheduler_cooperative.go
+own "$f"
+perl -0pi -e 's{(\n\t\tt := runqueue\.Pop\(\)\n\t\tif t == nil \{\n)}{\n\t\tgosymPoll() // gosym: signals that came while goroutines ran$1}' "$f"
+perl -0pi -e 's{(\t\t\t\t\treturn\n\t\t\t\t\}\n)(\t\t\t\twaitForEvents\(\)\n)}{$1\t\t\t\tif gosymEventWaiters > 0 { // gosym: goroutines wait for Symbian events\n\t\t\t\t\tgosymIdle(-1)\n\t\t\t\t\tcontinue\n\t\t\t\t}\n$2}' "$f"
+perl -0pi -e 's{\t\t\t\tsleepTicks\(timeLeft\)\n}{\t\t\t\tif gosymEventWaiters > 0 { // gosym: a Symbian event may come before the timer\n\t\t\t\t\tgosymIdle((ticksToNanoseconds(timeLeft) + 999) / 1000)\n\t\t\t\t} else {\n\t\t\t\t\tsleepTicks(timeLeft)\n\t\t\t\t}\n}' "$f"
+grep -q 'gosymPoll() // gosym' "$f" || fail "scheduler_cooperative.go: gosymPoll not patched"
+grep -q 'gosymIdle(-1)' "$f" || fail "scheduler_cooperative.go: waitForEvents not patched"
+grep -q 'gosymIdle((ticksToNanoseconds' "$f" || fail "scheduler_cooperative.go: sleepTicks not patched"

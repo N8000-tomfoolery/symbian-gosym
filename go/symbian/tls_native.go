@@ -18,12 +18,13 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unsafe"
+
+	"gosym/symbian/internal/sys"
 )
 
 // TLSConn is a TLS connection through the phone's TLS stack. It implements net.Conn.
@@ -104,7 +105,7 @@ func runCtx(ctx context.Context, op string, h int, r int, deadline time.Time) (i
 		return r, nil
 	}
 	for {
-		r = int(C.gs_net_poll(C.int(h), pollMs))
+		r = int(C.gs_net_poll(C.int(h), 0))
 		if r != opPending {
 			break
 		}
@@ -115,7 +116,7 @@ func runCtx(ctx context.Context, op string, h int, r int, deadline time.Time) (i
 			}
 			return 0, os.ErrDeadlineExceeded
 		}
-		runtime.Gosched()
+		sys.WaitEvent(deadline, ctx.Done()) // the handshake runs in ssl.dll's active objects (gs_idle_wait runs them)
 	}
 	if r < 0 {
 		return 0, symErr(op, r)

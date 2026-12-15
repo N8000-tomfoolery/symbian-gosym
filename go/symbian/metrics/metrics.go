@@ -15,7 +15,8 @@
 //
 // Read them on the PC with `gosym metrics DIR` (qembian), on the phone with tools/gotop or diag5800's Publish &
 // Subscribe page, or from Go with Read.
-// Runtime metrics (keys 1..8): uptime_s, heap_alloc, heap_sys, total_alloc, mallocs, frees, live_objects, goroutines.
+// Runtime metrics (keys 1..9): uptime_s, heap_alloc, heap_sys, total_alloc, mallocs, frees, live_objects, goroutines,
+// wakeups.
 package metrics
 
 import (
@@ -24,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"gosym/symbian/internal/sys"
 	"gosym/symbian/property"
 )
 
@@ -48,7 +50,7 @@ var (
 	start   = time.Now()
 	nChunks = -1
 
-	uptime, heapAlloc, heapSys, totalAlloc, mallocs, frees, live, goroutines *Metric
+	uptime, heapAlloc, heapSys, totalAlloc, mallocs, frees, live, goroutines, wakeups *Metric
 )
 
 func init() {
@@ -60,6 +62,7 @@ func init() {
 	frees = Counter("frees")
 	live = Counter("live_objects")
 	goroutines = Counter("goroutines") // gosym's TinyGo counts them (runtime.NumGoroutine)
+	wakeups = Counter("wakeups")       // returns of the Go thread from kernel waits (battery while idle)
 }
 
 // Counter registers a metric (or returns the one with this name). Use Add for counts and Set for gauges.
@@ -93,6 +96,7 @@ func Publish() error {
 	frees.Set(int64(ms.Frees))
 	live.Set(int64(ms.Mallocs - ms.Frees))
 	goroutines.Set(int64(runtime.NumGoroutine()))
+	wakeups.Set(int64(sys.Wakeups()))
 
 	cat := property.Own()
 	mu.Lock()

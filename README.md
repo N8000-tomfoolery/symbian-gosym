@@ -294,6 +294,35 @@ optimized path treats as fatal. QUIC's TLS runs in the program (Go's `crypto/tls
 - How it was found: `metrics` (heap, objects, goroutines), then gdb on the 32-bit ARM build under `qemu-arm -g`,
   walking TinyGo's heap metadata (16-byte blocks, 2 state bits each) for references to old objects.
 
+## Waiting (native backend)
+
+A gosym program that only waits (a daemon between requests, an app without input) lets the phone's CPU sleep: it
+wakes only when something happens.
+
+- When no goroutine can run, TinyGo's scheduler calls `gs_idle_wait` (`runtime/symrt.cpp`, patch 7 of
+  `runtime/tinygo-patches.sh`, `runtime/events_gosym.go`) instead of sleeping until its next timer. It blocks on the
+  thread's request semaphore until a Symbian request of the program completes, another thread of the program wakes
+  it (the IPC server thread for a new message, the UI main thread for an event or a finished call), or the next
+  timer is due.
+- Goroutines that wait for a request (sockets, DNS, TLS, IPC calls, properties, UI calls and events) block in
+  `sys.WaitEvent` on a channel that is closed at each event; they then poll their own request and wait again.
+- Every signal on the semaphore is accounted for: a completed request is marked as taken (its owner does not wait
+  for the signal again), a wake from another thread is a counted token, and a ready active object runs (ssl.dll and
+  CSecureSocket work through active objects in the Go thread). A signal that fits none of these is logged as
+  `gosym: N signal(s) of unknown requests`.
+- `symbian.Wakeups()` and the metric `wakeups`: how often the Go thread came back from a kernel wait.
+  `examples/goidle` measures wakeups per second per kind of wait. In qembian, 2026-12-15:
+
+  | Wait | before (polling) | now |
+  |---|---|---|
+  | `time.Sleep` | 0 | 0 |
+  | property wait | 28.6/s | 0 |
+  | IPC server without clients | 15.1/s | 0 |
+  | TCP read on a silent connection | 54.5/s | 0 |
+  | two property waits | 34.3/s | 0 |
+
+  Before, an idle gohttpd (IPC server and some keep-alive connections) woke the CPU about 100 times per second.
+
 ## Speed
 
 Benchmark (sha256 of 32 MB, 1 M map updates, sort of 1 M ints, explicit GC), ms, in qembian. QEMU's TCG is not the

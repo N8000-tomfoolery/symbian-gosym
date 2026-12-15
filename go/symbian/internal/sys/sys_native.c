@@ -35,6 +35,7 @@ W int gs_ses_call(int h, int f, const int *k, const int *v, const unsigned *p, c
 W int gs_proc_start(const char *e, int el, const char *a, int al) { (void)e; (void)el; (void)a; (void)al; return -5; }
 W void gs_proc_rendezvous(int e) { (void)e; }
 W int gs_proc_rec_size(void) { return 0; }
+W unsigned gs_wakeups(void) { return 0; }
 W int gs_proc_list(void *b, int m) { (void)b; (void)m; return -5; }
 W unsigned gs_own_pid(void) { return 0; }
 W int gs_ui_call(int o, int a, const void *p, int l, void *u, int m) { (void)o; (void)a; (void)p; (void)l; (void)u; (void)m; return -5; }

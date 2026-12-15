@@ -37,6 +37,7 @@ int gs_ses_call(int h, int fn, const int *kind, const int *val, const unsigned *
 int gs_proc_start(const char *exe, int elen, const char *args, int alen);
 void gs_proc_rendezvous(int err);
 int gs_proc_rec_size(void);
+unsigned gs_wakeups(void);
 unsigned gs_own_pid(void);
 int gs_proc_list(void *buf, int max);
 int gs_ui_call(int op, int a, const void *p, int len, void *out, int outmax);
@@ -65,11 +66,11 @@ func ptr(b []byte) unsafe.Pointer {
 	return unsafe.Pointer(&b[0])
 }
 
-func ReqPoll(id int) int          { return int(C.gs_req_poll(C.int(id))) }
-func ReqOutLen(id, i int) int     { return int(C.gs_req_outlen(C.int(id), C.int(i))) }
-func ReqRelease(id int)           { C.gs_req_release(C.int(id)) }
-func ReqCancel(id int)            { C.gs_req_cancel(C.int(id)) }
-func OwnSID() uint32              { return uint32(C.gs_own_sid()) }
+func ReqPoll(id int) int             { return int(C.gs_req_poll(C.int(id))) }
+func ReqOutLen(id, i int) int        { return int(C.gs_req_outlen(C.int(id), C.int(i))) }
+func ReqRelease(id int)              { C.gs_req_release(C.int(id)) }
+func ReqCancel(id int)               { C.gs_req_cancel(C.int(id)) }
+func OwnSID() uint32                 { return uint32(C.gs_own_sid()) }
 func PropDelete(cat, key uint32) int { return int(C.gs_prop_delete(C.uint(cat), C.uint(key))) }
 
 func PropDefine(cat, key uint32, typ, read int) int {
@@ -119,15 +120,16 @@ func MsgWrite(s, i int, b []byte, off int) int {
 	}
 	return int(C.gs_msg_write(C.int(s), C.int(i), p, C.int(len(b)), C.int(off)))
 }
-func MsgWriteInt(s, i, v int) int    { return int(C.gs_msg_write_int(C.int(s), C.int(i), C.int(v))) }
-func MsgClientSID(s int) uint32      { return uint32(C.gs_msg_client_sid(C.int(s))) }
-func MsgHasCap(s, c int) bool        { return C.gs_msg_has_cap(C.int(s), C.int(c)) != 0 }
-func MsgComplete(s, code int)        { C.gs_msg_complete(C.int(s), C.int(code)) }
-func MsgDrop(s int)                  { C.gs_msg_drop(C.int(s)) }
-func SesClose(h int)                 { C.gs_ses_close(C.int(h)) }
-func ProcRendezvous(err int)         { C.gs_proc_rendezvous(C.int(err)) }
-func ProcRecSize() int                { return int(C.gs_proc_rec_size()) }
-func OwnPID() uint32                  { return uint32(C.gs_own_pid()) }
+func MsgWriteInt(s, i, v int) int { return int(C.gs_msg_write_int(C.int(s), C.int(i), C.int(v))) }
+func MsgClientSID(s int) uint32   { return uint32(C.gs_msg_client_sid(C.int(s))) }
+func MsgHasCap(s, c int) bool     { return C.gs_msg_has_cap(C.int(s), C.int(c)) != 0 }
+func MsgComplete(s, code int)     { C.gs_msg_complete(C.int(s), C.int(code)) }
+func MsgDrop(s int)               { C.gs_msg_drop(C.int(s)) }
+func SesClose(h int)              { C.gs_ses_close(C.int(h)) }
+func ProcRendezvous(err int)      { C.gs_proc_rendezvous(C.int(err)) }
+func Wakeups() uint32             { return uint32(C.gs_wakeups()) }
+func ProcRecSize() int            { return int(C.gs_proc_rec_size()) }
+func OwnPID() uint32              { return uint32(C.gs_own_pid()) }
 
 // ProcList fills buf with records of gosym programs (layout: TGsProcRec in symrt.cpp) and returns how many there
 // are (may be more than fit), or an error code.

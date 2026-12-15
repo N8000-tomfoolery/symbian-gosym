@@ -8,6 +8,7 @@ package symbian
 /*
 void gs_log(const void *p, unsigned int n);
 unsigned int gs_ticks_ms(void);
+unsigned int gs_wakeups(void);
 */
 import "C"
 
@@ -26,3 +27,7 @@ func Log(msg string) {
 
 // Ticks returns the phone's millisecond tick counter.
 func Ticks() uint32 { return uint32(C.gs_ticks_ms()) }
+
+// Wakeups returns how often the program's Go thread came back from a kernel wait (sleep or request) since it
+// started. While a program only waits, wakeups per second is what it costs in battery.
+func Wakeups() uint32 { return uint32(C.gs_wakeups()) }

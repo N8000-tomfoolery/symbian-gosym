@@ -169,17 +169,13 @@ func (a *App) pollEvents() {
 		r, kind, id, index := sys.UINext()
 		if r == 1 {
 			a.events <- Event{Kind(kind), id, index}
-			sleep = time.Millisecond
 			continue
 		}
 		if r < 0 {
 			close(a.events)
 			return
 		}
-		time.Sleep(sleep)
-		if sleep < 20*time.Millisecond {
-			sleep *= 2
-		}
+		sys.WaitEvent(time.Time{}, nil) // the main thread wakes the Go thread for each queued event
 	}
 }
 

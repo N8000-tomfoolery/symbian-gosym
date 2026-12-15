@@ -5,6 +5,7 @@
  * define the __sync builtins by name, hence the asm labels. */
 __attribute__((weak)) void gs_log(const void *p, unsigned int n) { (void)p; (void)n; }
 __attribute__((weak)) unsigned int gs_ticks_ms(void) { return 0; }
+__attribute__((weak)) unsigned int gs_wakeups(void) { return 0; }
 
 unsigned int gs_tas4(volatile unsigned int *p, unsigned int v) __asm__("__sync_lock_test_and_set_4");
 unsigned int gs_cas4(volatile unsigned int *p, unsigned int o, unsigned int n) __asm__("__sync_val_compare_and_swap_4");

@@ -3,7 +3,6 @@ package sys
 import (
 	"fmt"
 	"os"
-	"runtime"
 	"time"
 )
 
@@ -85,15 +84,14 @@ func Name(code int) string {
 	return "error"
 }
 
-// Await polls request id until it completes or the deadline passes (zero: no deadline). Between polls it lets
-// other goroutines run and then sleeps 1 ms, doubling up to 20 ms.
+// Await waits until request id completes or the deadline passes (zero: no deadline). Between polls it waits for
+// the program's next Symbian event (WaitEvent): no timed polling, the thread sleeps while nothing happens.
 func Await(id int, deadline time.Time) (int, error) {
 	return AwaitPoll(func() int { return ReqPoll(id) }, deadline)
 }
 
 // AwaitPoll is Await with another poll function (for example UIPoll).
 func AwaitPoll(poll func() int, deadline time.Time) (int, error) {
-	sleep := time.Duration(0)
 	for {
 		if r := poll(); r != Pending {
 			return r, nil
@@ -101,14 +99,6 @@ func AwaitPoll(poll func() int, deadline time.Time) (int, error) {
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			return 0, os.ErrDeadlineExceeded
 		}
-		if sleep == 0 {
-			runtime.Gosched()
-			sleep = time.Millisecond
-			continue
-		}
-		time.Sleep(sleep)
-		if sleep < 20*time.Millisecond {
-			sleep *= 2
-		}
+		WaitEvent(deadline, nil)
 	}
 }

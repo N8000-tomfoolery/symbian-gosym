@@ -1,0 +1,7 @@
+# gosym project file (../../README.md): goidle, the CPU time a gosym program uses while it only waits.
+name = "goidle"
+uid3 = "0xe5800a9c"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+console = true
+iap = 0

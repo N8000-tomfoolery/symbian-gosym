@@ -123,11 +123,16 @@ extern "C" unsigned long long gs_monotonic_ns(void) {
   return ((((unsigned long long)high) << 32) | t) * (unsigned long long)TickPeriodUs() * 1000ull;
 }
 extern "C" unsigned gs_ticks_ms(void) { return (unsigned)(gs_monotonic_ns() / 1000000ull); }
+// Wakeups: how often the Go thread came back from a kernel wait (a sleep, a wait for a request). Each one takes
+// the CPU out of its sleep state: the number per second while idle is what costs battery (metrics "wakeups").
+extern "C" { volatile unsigned gs_wakeup_count = 0; }
+extern "C" unsigned gs_wakeups(void) { return gs_wakeup_count; }
 extern "C" void gs_sleep_ns(unsigned long long ns) {
   unsigned long long us = (ns + 999) / 1000;
   while (us > 0) {
     TInt chunk = us > 1000000000ull ? 1000000000 : (TInt)us;
     User::AfterHighRes(chunk);
+    gs_wakeup_count++;
     us -= chunk;
   }
 }
@@ -157,7 +162,9 @@ extern "C" void gs_data_range(unsigned long* aStart, unsigned long* aEnd) {
 }
 
 // ---- threads ----
+TThreadId gGsWorkerId;   // the Go thread: other threads wake it (symrt.cpp, GsWakeWorker)
 static TInt Worker(TAny*) {
+  gGsWorkerId = RThread().Id();
   CTrapCleanup* tc = CTrapCleanup::New();
   if (!tc) return KErrNoMemory;
   // An active scheduler for libraries that work through active objects (CSecureSocket and ssl.dll): Go never
