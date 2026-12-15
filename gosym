@@ -453,6 +453,10 @@ ensure_session() {
   fi
 }
 run() {
+  load
+  # An Avkon app started as a plain process (sydb run) dies in CAknAppUi::BaseConstructL (USER 23 from C:,
+  # KERN-EXEC 3 from E:; qembian 2026-12-15, DESIGN-UI.md). Through the app launcher it works.
+  [ "$UI" = true ] && die "ui = true: an app starts through the app launcher: gosym install $DIR, then sydb launch $UID3"
   build; ensure_session
   local log=$QEMBIAN/build/$SESSION/serial.log off res
   off=$(stat -c %s "$log" 2>/dev/null || echo 0)

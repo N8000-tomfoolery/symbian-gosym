@@ -3,6 +3,6 @@ name = "gotop"
 uid3 = "0xe5800a9a"
 compiler = "tinygo-native"
 capabilities = []
-console = true
+ui = true
 heap_mb = 8
 version = "1.0.0"

@@ -399,6 +399,10 @@ How it works (`runtime/uiglue.cpp`; design and plan: `DESIGN-UI.md`):
 - gosym generates the app and registration resources (caption = `name`) and links the Avkon libraries.
 - Rows: a tap on a row highlights it (`Select`); a tap on the highlighted row or the select key opens it (`Open`).
 - The system can still close the app (task list, out of memory): then the app ends without an `Exit` event.
+- Start it through the app launcher: `gosym install DIR`, then the menu or `sydb launch UID3`. Started as a plain
+  process (`sydb run`, so `gosym run`) the app dies in `CAknAppUi::BaseConstructL`; `gosym run` refuses `ui = true`.
+  An app gets no command line arguments.
+- Close the app before `gosym install` installs it again (over the running app: -10254).
 
 Verified in qembian (2026-12-15, `examples/goui`): title (also updated from a goroutine every second), list in
 both styles, highlight, select and open by key and by tap, notes, the Options menu, the Back and Exit softkeys,

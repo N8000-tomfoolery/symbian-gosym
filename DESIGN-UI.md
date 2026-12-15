@@ -1,7 +1,8 @@
 # Design: a UI library for gosym (Avkon)
 
 Status (2026-12-15): step 1 done and most of step 2 (title, list, menu, softkeys, notes, events), verified in
-qembian with `examples/goui`. Open: queries, the text view, gotop v2. Markers: [verified] (with the evidence), [inferred] (best
+qembian with `examples/goui`. Step 3 done too (`tools/gotop` is an app). Open: queries, the
+text view. Markers: [verified] (with the evidence), [inferred] (best
 guess, with the reason), [doubt] (open question).
 
 ## Goal
@@ -151,3 +152,10 @@ The `gosym` script has uncommitted changes of another session (the `gc` option).
 - [doubt] At app exit the app UI kills the worker and then cancels the pump, which takes the UI lock. If the worker
   dies while it holds that lock (a few instructions in `gs_ui_call` / `gs_ui_next`), the exit would hang. Not seen;
   a fix is to cancel without the lock once the worker is dead.
+- [doubt] Started as a plain process (`RProcess::Create`, `sydb run`) instead of through the app launcher, the app
+  dies in `CAknAppUi::BaseConstructL`: USER 23 (16-bit descriptor overflow, in Bafl, called from Avkon) when the
+  EXE is on C: and its resources on E:, KERN-EXEC 3 when both are on E: (qembian 2026-12-15, `sydb catch`). Through
+  `sydb launch` it works. Not known whether hand-written Avkon apps (hello5800) behave the same. `gosym run`
+  refuses `ui = true` for now.
+- [inferred] An install over the running app failed with -10254 (the installer log says CertificateValidationError);
+  after the app was closed the same package installed. The file in use is the probable cause.
