@@ -313,7 +313,7 @@ int gs_sock_connect(int h, unsigned aIp, int aPort) {
 }
 int gs_sock_bind(int h, int aPort) {
   if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
-  gSocks[h]->iSock.SetOpt(KSoReuseAddr, KSolInetIp, 1);
+  if (aPort != 0) gSocks[h]->iSock.SetOpt(KSoReuseAddr, KSolInetIp, 1);   // needs NetworkControl; pointless for 0
   TInetAddr a(KInetAddrAny, aPort);
   return gSocks[h]->iSock.Bind(a);
 }

@@ -60,22 +60,23 @@ func Default() *Network {
 	return nets[0]
 }
 
-// NetworkFor returns the network of access point iap: Default for iap <= 0 or when the default connection is up on
-// iap, else a network of its own (made on first use, kept for the program's lifetime).
+// NetworkFor returns the network of access point iap: Default for iap <= 0; the network already made for iap; the
+// default network when it is up on iap; else a network of its own (made on first use, kept for the program's
+// lifetime). So one access point keeps one network, whichever came up first.
 func NetworkFor(iap int) (*Network, error) {
 	if iap <= 0 {
 		return Default(), nil
 	}
 	d := Default()
-	if d.IAP() == iap {
-		return d, nil
-	}
 	netsMu.Lock()
 	defer netsMu.Unlock()
 	for _, nw := range nets[1:] {
 		if nw != nil && nw.iap == iap {
 			return nw, nil
 		}
+	}
+	if d.IAP() == iap {
+		return d, nil
 	}
 	for i := 1; i < maxNetworks; i++ {
 		if nets[i] == nil {
