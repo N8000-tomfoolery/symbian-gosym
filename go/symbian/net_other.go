@@ -42,3 +42,5 @@ func (c *TLSConn) ALPNSupported() bool { return false }
 func DialTLS(ctx context.Context, addr, serverName string, alpn []string) (*TLSConn, error) {
 	return nil, errors.New("symbian: DialTLS needs compiler = \"tinygo-native\" on the phone")
 }
+
+func netStop() int { return -5 }

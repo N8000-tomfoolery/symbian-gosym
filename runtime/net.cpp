@@ -223,6 +223,16 @@ int gs_net_start(int aIap) {
   return GS_PENDING;
 }
 int gs_net_iap(void) { return gConnUp ? gIap : 0; }
+// The connection went down (KErrNotReady from a socket or DNS after a network change): forget it, so that the next
+// gs_net_start starts a new one. Sockets on the old connection fail from now on; Go closes them.
+void gs_net_reset(void) {
+  if (gConnOp.iPending) return;                      // a start runs: it decides
+  if (gDnsOpen) { gDns.Close(); gDnsOpen = EFalse; }
+  if (gConnUp) { gConn.Close(); gConnUp = EFalse; }
+  RDebug::Printf("gosym net: connection reset (IAP %d): the next use starts a new one", gIap);
+}
+// For tests (net_test.go): stop the connection, as a network change does. Sockets on it fail afterwards.
+int gs_net_stop(void) { return gConnUp ? gConn.Stop(RConnection::EStopNormal) : KErrNotReady; }
 
 // DNS: start, poll GS_H_DNS, then gs_dns_addr() gives the IPv4 address (host byte order).
 int gs_dns_start(const char* aName, int aLen) {

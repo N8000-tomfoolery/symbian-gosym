@@ -19,6 +19,8 @@ __attribute__((weak)) int gs_net_poll(int h, int ms) { (void)h; (void)ms; return
 __attribute__((weak)) void gs_net_cancel(int h) { (void)h; }
 __attribute__((weak)) int gs_net_start(int iap) { (void)iap; return -5; }
 __attribute__((weak)) int gs_net_iap(void) { return 0; }
+__attribute__((weak)) int gs_net_stop(void) { return -5; }
+__attribute__((weak)) void gs_net_reset(void) {}
 __attribute__((weak)) int gs_net_default_iap(void) { return 0; }
 __attribute__((weak)) int gs_dns_start(const char *n, int l) { (void)n; (void)l; return -5; }
 __attribute__((weak)) unsigned int gs_dns_addr(void) { return 0; }

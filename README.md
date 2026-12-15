@@ -217,6 +217,10 @@ TinyGo's `net` package does not use system calls: it sends every socket operatio
 - Asynchronous: Go starts a request and polls it (`gs_net_poll`, at most 10 ms per poll) and yields to other
   goroutines in between, so a slow socket or the access point query does not stop the program. Read and write
   deadlines cancel the request.
+- After a network change the connection can go down under the program; sockets and DNS then fail with -18
+  (KErrNotReady). gosym then closes it and starts a new one on the same access point (no query) and tries once more
+  (gohttp issue #2; test: `TestReconnectAfterConnectionStopped` in `go/symbian/net_test.go`, which stops the
+  connection itself and needs `--caps NetworkControl`).
 - Needs `capabilities = ["NetworkServices"]`; without it, errors say "permission denied (add NetworkServices ...)".
 - Errors are `*symbian.Error` with the Symbian code (for example -34 connection refused, -5120 no such host,
   -3 cancelled when the access point query is closed).
@@ -313,6 +317,9 @@ wakes only when something happens.
   for the signal again), a wake from another thread is a counted token, and a ready active object runs (ssl.dll and
   CSecureSocket work through active objects in the Go thread). A signal that fits none of these is logged as
   `gosym: N signal(s) of unknown requests`.
+- Own C/C++ code with active objects (`sources` in `gosym.toml`, for example a client of the HTTP framework): wait
+  for it with `symbian.WaitEvent(deadline)`; gosym runs ready active objects while the thread waits. A goroutine
+  that only sleeps does not let them run.
 - `symbian.Wakeups()` and the metric `wakeups`: how often the Go thread came back from a kernel wait.
   `examples/goidle` measures wakeups per second per kind of wait. In qembian, 2026-12-15:
 
@@ -363,6 +370,9 @@ phone (properties, IPC, sockets, the UI) runs with `--phone`:
 - `t.Fatal`, `t.FailNow` and `t.Skip` end the test (patch 8 of `runtime/tinygo-patches.sh`): TinyGo's own
   `testing` only marked the test and let it run on. With the patch each test runs in its own goroutine, ended by
   `runtime.Goexit`; deferred functions still run. This applies to `--arm` and `--phone`.
+- `--caps C,C` adds capabilities to the test program (for example `NetworkControl` for the network tests of
+  `go/symbian`, which also need `examples/gonet/test-servers.sh` on the PC and the access point query answered).
+  System capabilities make gosym set symdev's `allow_privileged`; qembian's agent copies such a program.
 - Not yet: external test packages (`package X_test`), benchmarks, examples, fuzzing; tests that need the access
   point dialog (sockets) need someone or a script to answer it, as with `gosym run`.
 

@@ -16,6 +16,8 @@ int gs_net_poll(int h, int ms);
 void gs_net_cancel(int h);
 int gs_net_start(int iap);
 int gs_net_iap(void);
+int gs_net_stop(void);
+void gs_net_reset(void);
 int gs_net_default_iap(void);
 int gs_dns_start(const char *name, int len);
 unsigned int gs_dns_addr(void);
@@ -73,6 +75,9 @@ func SetIAP(id int) { iapChoice = id }
 // IAP returns the access point of the running connection, 0 when the connection is not up.
 func IAP() int { return int(C.gs_net_iap()) }
 
+// netStop stops the connection (tests: a network change).
+func netStop() int { return int(C.gs_net_stop()) }
+
 // LocalIP returns the phone's IPv4 address on the connection (starting it if needed), for example to show where a
 // server on the phone can be reached.
 func LocalIP() (netip.Addr, error) { return netdev{}.Addr() }
@@ -91,6 +96,9 @@ func NetUp() (int, error) {
 	if iap < 0 {
 		iap = int(C.gs_net_default_iap())
 	}
+	if lastIAP > 0 {
+		iap = lastIAP // a new connection after a network change: the same access point, no query
+	}
 	r := int(C.gs_net_start(C.int(iap)))
 	if r == opPending {
 		r, _ = wait(hConn, time.Time{})
@@ -98,7 +106,24 @@ func NetUp() (int, error) {
 	if r < 0 {
 		return 0, symErr("connect to network", r)
 	}
+	lastIAP = r
 	return r, nil
+}
+
+// lastIAP is the access point of the last connection that came up: a new connection after a reset uses it.
+var lastIAP int
+
+// errNotReady is KErrNotReady: what sockets and DNS give when the connection under them went down.
+const errNotReady = -18
+
+// reconnect forgets a connection that went down (gs_net_reset) and starts a new one on the same access point.
+// gohttp issue #2: without it, every socket failed with -18 until the program restarted.
+func reconnect() error {
+	netUpMu.Lock()
+	C.gs_net_reset()
+	netUpMu.Unlock()
+	_, err := NetUp()
+	return err
 }
 
 // txHandle selects a socket's send operation (net.cpp GS_TX): sends and receives run independently.
@@ -179,8 +204,18 @@ func (netdev) GetHostByName(name string) (netip.Addr, error) {
 	}
 	dnsMu.Lock()
 	defer dnsMu.Unlock()
-	r := int(C.gs_dns_start((*C.char)(unsafe.Pointer(unsafe.StringData(name))), C.int(len(name))))
-	if _, err := run("lookup "+name, hDNS, r, time.Time{}); err != nil {
+	lookup := func() error {
+		r := int(C.gs_dns_start((*C.char)(unsafe.Pointer(unsafe.StringData(name))), C.int(len(name))))
+		_, err := run("lookup "+name, hDNS, r, time.Time{})
+		return err
+	}
+	err := lookup()
+	if e, ok := err.(*Error); ok && e.Code == errNotReady { // the connection went down: a new one, then once more
+		if err = reconnect(); err == nil {
+			err = lookup()
+		}
+	}
+	if err != nil {
 		return netip.Addr{}, err
 	}
 	return addr4(uint32(C.gs_dns_addr())), nil
@@ -208,6 +243,12 @@ func (netdev) Socket(domain int, stype int, protocol int) (int, error) {
 		return -1, err
 	}
 	h := int(C.gs_sock_open(boolInt(stype == 1)))
+	if h == errNotReady { // the connection went down: a new one, then once more
+		if err := reconnect(); err != nil {
+			return -1, err
+		}
+		h = int(C.gs_sock_open(boolInt(stype == 1)))
+	}
 	if h < 0 {
 		return -1, symErr("socket", h)
 	}
