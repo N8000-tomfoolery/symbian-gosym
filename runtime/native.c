@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>     /* rename */
 #include <setjmp.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -60,7 +61,7 @@ enum {
   SYS_exit = 1, SYS_read = 3, SYS_write = 4, SYS_close = 6, SYS_getpid = 20, SYS_ioctl = 54, SYS__llseek = 140,
   SYS_sched_yield = 158, SYS_nanosleep = 162, SYS_fstat64 = 197, SYS_fcntl64 = 221, SYS_gettid = 224,
   SYS_exit_group = 248, SYS_clock_gettime = 263, SYS_openat = 322, SYS_mkdirat = 323, SYS_fstatat64 = 327,
-  SYS_unlinkat = 328, SYS_getrandom = 384, SYS_clock_gettime64 = 403, SYS_getdents64 = 217
+  SYS_unlinkat = 328, SYS_renameat = 329, SYS_getrandom = 384, SYS_clock_gettime64 = 403, SYS_getdents64 = 217
 };
 #define URANDOM_FD 0x7ffffff0   /* pseudo descriptor: reads come from gs_random (TRandom) */
 
@@ -229,6 +230,8 @@ long gosym_linux_syscall(long nr, long a0, long a1, long a2, long a3, long a4, l
     case SYS_mkdirat: return mkdir((const char *)a1, (mode_t)a2) < 0 ? lerr() : 0;
     case SYS_unlinkat:                                             /* (dirfd, path, flags): 0x200 = AT_REMOVEDIR */
       return ((a2 & 0x200) ? rmdir((const char *)a1) : unlink((const char *)a1)) < 0 ? lerr() : 0;
+    case SYS_renameat:                                             /* (olddirfd, old, newdirfd, new): dirfds ignored */
+      return rename((const char *)a1, (const char *)a3) < 0 ? lerr() : 0;
     case SYS_exit: case SYS_exit_group: exit((int)a0); return 0;
     case SYS_getpid: case SYS_gettid: return 1;
     case SYS_sched_yield: return 0;

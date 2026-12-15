@@ -76,6 +76,7 @@ enum TUiOp {
   EOpAskText = 10,   // text = "prompt\tinitial"; a = maximum length; result: the text (out), KErrCancel when cancelled
   EOpConfirm = 11,   // text: a yes/no query; result 1 yes, 0 no
   EOpChoose = 12,    // text = "heading\noption\noption..."; result: the chosen index, KErrCancel when cancelled
+  EOpAskSecret = 14,  // as EOpAskText, with a secret editor (the characters show as *); no initial text
   EOpForeground = 13, // a = 1 to the front (a = 2: and stay above other apps), 0 to the back
 };
 // Events (UI -> Go).
@@ -403,7 +404,8 @@ public:
         CleanupStack::PopAndDestroy(t);
         return KErrNone;
       }
-      case EOpAskText: return AskTextL(c, text);
+      case EOpAskText: return AskTextL(c, text, R_GOSYM_TEXT_QUERY);
+      case EOpAskSecret: return AskTextL(c, text, R_GOSYM_SECRET_QUERY);
       case EOpConfirm: {
         HBufC* t = Utf16L(text.Ptr(), text.Length());
         CleanupStack::PushL(t);
@@ -436,7 +438,7 @@ public:
     return n;
   }
   // "prompt\tinitial"; a = maximum length.
-  TInt AskTextL(const TUiCall& c, const TDesC8& aText) {
+  TInt AskTextL(const TUiCall& c, const TDesC8& aText, TInt aResource) {
     HBufC* t = Utf16L(aText.Ptr(), aText.Length());
     CleanupStack::PushL(t);
     TInt tab = t->Locate('\t');
@@ -449,7 +451,7 @@ public:
     CAknTextQueryDialog* q = CAknTextQueryDialog::NewL(b);
     q->SetPromptL(prompt);
     q->SetMaxLength(max);
-    TInt r = q->ExecuteLD(R_GOSYM_TEXT_QUERY) ? Output(c, b) : KErrCancel;
+    TInt r = q->ExecuteLD(aResource) ? Output(c, b) : KErrCancel;
     CleanupStack::PopAndDestroy(2, t);
     return r;
   }

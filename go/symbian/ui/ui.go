@@ -49,6 +49,7 @@ const (
 	opConfirm    = 11
 	opChoose     = 12
 	opForeground = 13
+	opAskSecret  = 14
 )
 
 // Kind is the kind of an Event.
@@ -255,6 +256,23 @@ func (a *App) AskText(prompt, initial string, max int) (string, error) {
 	}
 	out := make([]byte, max*3) // UTF-8: at most 3 bytes per character of the phone's 16-bit text
 	n, err := a.callOut(opAskText, max, []byte(clean(prompt)+"\t"+clean(initial)), out)
+	if isCancel(err) {
+		return "", ErrCancel
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(out[:n]), nil
+}
+
+// AskSecret asks for a secret such as a password (at most max characters, 0: 128): the editor shows each character as
+// *. It starts empty.
+func (a *App) AskSecret(prompt string, max int) (string, error) {
+	if max <= 0 || max > 128 {
+		max = 128
+	}
+	out := make([]byte, max*3)
+	n, err := a.callOut(opAskSecret, max, []byte(clean(prompt)+"\t"), out)
 	if isCancel(err) {
 		return "", ErrCancel
 	}
