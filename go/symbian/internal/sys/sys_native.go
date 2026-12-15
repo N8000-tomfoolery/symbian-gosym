@@ -39,6 +39,10 @@ void gs_proc_rendezvous(int err);
 int gs_proc_rec_size(void);
 unsigned gs_own_pid(void);
 int gs_proc_list(void *buf, int max);
+int gs_ui_call(int op, int a, const void *p, int len);
+int gs_ui_poll(int id);
+void gs_ui_release(int id);
+int gs_ui_next(int *kind, int *id, int *index);
 */
 import "C"
 
@@ -158,4 +162,19 @@ func ProcStart(exe, args string) int {
 	e, en := cstr(exe)
 	a, an := cstr(args)
 	return int(C.gs_proc_start(e, en, a, an))
+}
+
+// UICall queues a call to the Avkon UI (runtime/uiglue.cpp) and returns a call id for UIPoll. The caller keeps b
+// alive until the call is done.
+func UICall(op, a int, b []byte) int {
+	return int(C.gs_ui_call(C.int(op), C.int(a), ptr(b), C.int(len(b))))
+}
+func UIPoll(id int) int { return int(C.gs_ui_poll(C.int(id))) }
+func UIRelease(id int)  { C.gs_ui_release(C.int(id)) }
+
+// UINext returns (1, kind, id, index) for a queued UI event, 0 when none is queued, or an error code.
+func UINext() (r, kind, id, index int) {
+	var k, i, x C.int
+	r = int(C.gs_ui_next(&k, &i, &x))
+	return r, int(k), int(i), int(x)
 }

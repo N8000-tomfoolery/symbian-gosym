@@ -37,3 +37,7 @@ W void gs_proc_rendezvous(int e) { (void)e; }
 W int gs_proc_rec_size(void) { return 0; }
 W int gs_proc_list(void *b, int m) { (void)b; (void)m; return -5; }
 W unsigned gs_own_pid(void) { return 0; }
+W int gs_ui_call(int o, int a, const void *p, int l) { (void)o; (void)a; (void)p; (void)l; return -5; }
+W int gs_ui_poll(int i) { (void)i; return -5; }
+W void gs_ui_release(int i) { (void)i; }
+W int gs_ui_next(int *k, int *i, int *x) { (void)k; (void)i; (void)x; return -5; }

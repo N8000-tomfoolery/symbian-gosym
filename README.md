@@ -59,7 +59,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3). `examples/goui` (an app with the S60 UI).
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -95,6 +95,7 @@ nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (G
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
+ui = false                # native: true = an S60 app with a window (gosym/symbian/ui) instead of the console
 version = "1.0.0"
 ```
 
@@ -151,6 +152,7 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 | `gosym/symbian/metrics` | expvar-like numbers in P&S: `Counter(name)` with `Add`/`Set`, `Start(interval)`, `Publish`. The runtime's numbers (uptime, heap, allocations) are always included |
 | `gosym/symbian/metrics/auto` | `import _ "gosym/symbian/metrics/auto"`: publish the runtime numbers every 2 s, no code |
 | `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability |
+| `gosym/symbian/ui` | The S60 (Avkon) UI for `ui = true`: `Run`, title, a list (one or two lines per row), the Options menu, softkeys, notes, `Events()` (menu command, select, open, Exit, Back). Section "User interface" |
 
 Waiting (an IPC call, a property change) never blocks the program: the packages poll the request and let other
 goroutines run in between (`internal/sys.Await`: yield, then sleeps of 1 to 20 ms). An IPC server runs in a helper
@@ -365,6 +367,43 @@ Verified 2026-12-14 with `examples/golib`: breakpoint hit in thread `golib::gosy
 true, `eval name` = `{ptr = ... "own category", len = 12}`, `finish` back to main.go:29, `detach`, program finished
 with 0 failed.
 
+## User interface (ui = true)
+
+With `ui = true` in `gosym.toml` (native backend only) the program is an S60 app with a window: status pane with
+the title, a list, softkeys Options/Exit, the Options menu. It has no console; `fmt` output goes to the debug log.
+
+```go
+ui.Run(func(app *ui.App) error {
+	app.SetTitle("Hello")
+	app.SetMenu(ui.Item{ID: 1, Text: "Refresh"})
+	app.List().SetItems(ui.Double, []ui.Row{{"first", "detail"}})
+	for ev := range app.Events() {
+		switch ev.Kind {
+		case ui.Command: // ev.ID: the menu item
+		case ui.Open:    // ev.Index: the row
+		case ui.Exit:    // the Exit softkey: return to end the app
+			return nil
+		}
+	}
+	return nil
+})
+```
+
+How it works (`runtime/uiglue.cpp`; design and plan: `DESIGN-UI.md`):
+
+- Avkon runs in the main thread (`EikStart::RunApplication`, 8 MB heap); the app UI starts the Go worker thread.
+  The app ends when Go's main returns (or on `app.Quit()`).
+- Go never touches Avkon. A call (`SetTitle`, `SetItems`, ...) is queued; the main thread runs it in an active
+  object and stores the result; Go waits for it by polling, so other goroutines keep running.
+- Events (menu command, row highlighted or opened, Exit, Back) come back through a queue to `app.Events()`.
+- gosym generates the app and registration resources (caption = `name`) and links the Avkon libraries.
+- Rows: a tap on a row highlights it (`Select`); a tap on the highlighted row or the select key opens it (`Open`).
+- The system can still close the app (task list, out of memory): then the app ends without an `Exit` event.
+
+Verified in qembian (2026-12-15, `examples/goui`): title (also updated from a goroutine every second), list in
+both styles, highlight, select and open by key and by tap, notes, the Options menu, the Back and Exit softkeys,
+Quit. `sydb ui` reads the title, softkeys and rows, so the app can be tested by script. Not tested on the real 5800.
+
 ## Limits
 
 - The worker thread has 80 KB of stack (the kernel maximum). wasm2c stops a program at call depth 200 with
@@ -382,6 +421,7 @@ with 0 failed.
 | `gosym` | The CLI (bash) |
 | `runtime/wasi.c` | All WASI preview 1 functions and the `symbian` import module; also the PC `main` |
 | `runtime/e32glue.cpp` | `E32Main`, worker thread, console, debug log, clocks, sleep, random, arguments |
+| `runtime/uiglue.cpp` | `ui = true`: the Avkon app (own `E32Main`), the call pump and the event queue for `gosym/symbian/ui`; stand-ins in other builds |
 | `runtime/gosym-host.h` | The platform functions between the two files above |
 | `runtime/symbian-wasm.h` | wasm2c runtime settings for Symbian (setjmp, call depth, inline aligned memory access) |
 | `runtime/native.c` | Native backend: Linux system calls on Open C, libc calls of TinyGo's runtime, GC roots, `gosym_run` |

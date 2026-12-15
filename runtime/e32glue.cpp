@@ -15,6 +15,9 @@
 #include <string.h>
 #include "gosym-config.h"
 #include "gosym-host.h"
+#ifndef GOSYM_UI
+#define GOSYM_UI 0
+#endif
 
 static CConsoleBase* gCons = NULL;
 static TBool gWait = ETrue;
@@ -194,9 +197,15 @@ static TInt Worker(TAny*) {
   return code;
 }
 
+// The worker thread, suspended. A UI build (GOSYM_UI, uiglue.cpp) starts it from its app UI and has its own E32Main.
+TInt GosymCreateWorker(RThread& aThread) {
+  return aThread.Create(_L("gosym"), Worker, 0x14000, 0x10000, GOSYM_HEAP_MB * 0x100000, NULL);
+}
+
+#if !GOSYM_UI
 GLDEF_C TInt E32Main() {
   RThread t;
-  TInt r = t.Create(_L("gosym"), Worker, 0x14000, 0x10000, GOSYM_HEAP_MB * 0x100000, NULL);
+  TInt r = GosymCreateWorker(t);
   if (r != KErrNone) { RDebug::Printf("gosym: worker thread %d", r); return r; }
   TRequestStatus s;
   t.Logon(s); t.Resume(); User::WaitForRequest(s);
@@ -208,3 +217,4 @@ GLDEF_C TInt E32Main() {
   t.Close();
   return code;
 }
+#endif

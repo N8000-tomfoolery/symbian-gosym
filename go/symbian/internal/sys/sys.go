@@ -88,9 +88,14 @@ func Name(code int) string {
 // Await polls request id until it completes or the deadline passes (zero: no deadline). Between polls it lets
 // other goroutines run and then sleeps 1 ms, doubling up to 20 ms.
 func Await(id int, deadline time.Time) (int, error) {
+	return AwaitPoll(func() int { return ReqPoll(id) }, deadline)
+}
+
+// AwaitPoll is Await with another poll function (for example UIPoll).
+func AwaitPoll(poll func() int, deadline time.Time) (int, error) {
 	sleep := time.Duration(0)
 	for {
-		if r := ReqPoll(id); r != Pending {
+		if r := poll(); r != Pending {
 			return r, nil
 		}
 		if !deadline.IsZero() && time.Now().After(deadline) {

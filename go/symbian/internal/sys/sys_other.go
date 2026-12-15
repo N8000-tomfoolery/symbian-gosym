@@ -43,3 +43,7 @@ func ProcRendezvous(err int)                  {}
 func ProcRecSize() int                        { return 0 }
 func ProcList(buf []byte, max int) int        { return notSupported }
 func OwnPID() uint32                          { return 0 }
+func UICall(op, a int, b []byte) int          { return notSupported }
+func UIPoll(id int) int                       { return notSupported }
+func UIRelease(id int)                        {}
+func UINext() (r, kind, id, index int)        { return notSupported, 0, 0, 0 }
