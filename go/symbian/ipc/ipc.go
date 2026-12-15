@@ -221,6 +221,8 @@ func (s *Session) Start(fn int, args ...Arg) (*Pending, error) {
 }
 
 // Wait waits for the call (letting other goroutines run) until it completes or the deadline passes (zero: none).
+// After a timeout the call still runs and the server may still use the buffers of In and Out arguments: keep p and
+// call Wait again; the buffers stay alive through p.
 // A negative completion code is returned as an *Error together with the Result.
 func (p *Pending) Wait(deadline time.Time) (Result, error) {
 	if p.res != nil {

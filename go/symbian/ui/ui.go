@@ -26,6 +26,7 @@ package ui
 
 import (
 	"errors"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -156,7 +157,8 @@ func (a *App) callOut(op, arg int, b, out []byte) (int, error) {
 	}
 	r, _ := sys.AwaitPoll(func() int { return sys.UIPoll(id) }, time.Time{})
 	sys.UIRelease(id)
-	_, _ = b, out // the main thread used them in place: keep them alive until here
+	runtime.KeepAlive(b) // the main thread used them in place: keep them alive until here (also for gc = "precise")
+	runtime.KeepAlive(out)
 	return r, sys.Err("ui call", r)
 }
 

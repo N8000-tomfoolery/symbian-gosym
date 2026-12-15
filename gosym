@@ -94,7 +94,7 @@ load() {
   DEBUG=$(cfg debug false); [ -n "$DEBUG_OPT" ] && DEBUG=$DEBUG_OPT
   NETHTTP=$(cfg nethttp tinygo)   # native: tinygo (TinyGo's reduced net/http) or go (Go's own, with HTTP/2)
   case $NETHTTP in tinygo|go) ;; *) die "nethttp must be tinygo or go (got '$NETHTTP')";; esac
-  GC_MODE=$(cfg gc conservative)   # native: TinyGo's GC, conservative or precise (README: "Memory")
+  GC_MODE=$(cfg gc precise)   # native: TinyGo's GC, precise (default) or conservative (README: "Memory")
   case $GC_MODE in conservative|precise) ;; *) die "gc must be conservative or precise (got '$GC_MODE')";; esac
   # Own Symbian C/C++ files of the project (paths relative to it; keep them out of the Go package directory, for
   # example in symbian/) and extra libraries. Headers next to a source file are copied too.

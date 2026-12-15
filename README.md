@@ -92,7 +92,7 @@ console = true            # text console window on the phone
 heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap)
 iap = 0                   # native networking: access point id; 0 = the phone asks at the first network use
 nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (Go's own: HTTP/2; section "HTTP/2")
-gc = "conservative"       # native: TinyGo's GC; "precise" for programs with many goroutines or random data (section "Memory")
+gc = "precise"            # native: TinyGo's GC, precise (default) or conservative (section "Memory")
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
@@ -269,8 +269,8 @@ optimized path treats as fatal. QUIC's TLS runs in the program (Go's `crypto/tls
 
 - The Go heap is one region that TinyGo maps at start: the largest power of two at or below `heap_mb`/4 (Symbian
   commits it at once). `heap_mb = 64` and `96` give 16 MB, `128` gives 32 MB. The 5800 has 128 MB RAM in total.
-- `gc = "precise"` in `gosym.toml` (default `"conservative"`): TinyGo's precise GC knows which words of a heap
-  object are pointers. On 32 bits this matters: with the conservative GC every word that looks like an address in
+- `gc = "precise"` in `gosym.toml` (the default since 2026-12-15; `"conservative"` is still there): TinyGo's precise
+  GC knows which words of a heap object are pointers. On 32 bits this matters: with the conservative GC every word that looks like an address in
   the heap counts as a pointer, and random data (TLS records, QUIC packets, the P-256 table in `.data`) hits a
   16 MB heap in a 4 GB address space often.
 - Goroutine stacks (patch 6 of `runtime/tinygo-patches.sh`): TinyGo scanned a goroutine stack as a whole object,
@@ -281,6 +281,11 @@ optimized path treats as fatal. QUIC's TLS runs in the program (Go's `crypto/tls
   runtime scans only the part in use of each live goroutine (from the current or saved stack pointer up), and an
   ending goroutine's stack is cleared. This needs `gc = "precise"`; with the conservative GC only the clearing
   helps.
+- Rules for code with the precise GC: a Go object must stay reachable through a typed pointer while C or Symbian
+  uses it. A `uintptr` does not keep it alive, and the compiler may drop a variable after its last use: keep
+  buffers of an asynchronous request in a struct that lives until the request completes (`ipc.Pending`), or call
+  `runtime.KeepAlive` after the wait (`ui`). gosym's own packages were checked for this on 2026-12-15: sockets, DNS
+  and TLS copy their buffers into C; IPC and UI calls keep them alive as described.
 - Verified 2026-12-15: an in-process HTTP/3 client and server (32-bit ARM, `qemu-arm`) stay at 1.8 MB over four
   connections (before: +0.9 MB per connection, never freed); on the phone see `examples/gohttp3`.
 - Other TinyGo differences seen on the way: `runtime.NumGoroutine` was a stub (patch 5); `sync.Pool` never drops
