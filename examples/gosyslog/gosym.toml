@@ -1,0 +1,9 @@
+# gosym project file (../../README.md): system events in Go: thread exits (proc.WatchExits), Connection Monitor
+# events (connmon), Publish & Subscribe system keys (property) and a directory listing (os.ReadDir).
+name = "gosyslog"
+uid3 = "0xe5800aa8"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+iap = 1
+heap_mb = 8
+version = "1.0.0"

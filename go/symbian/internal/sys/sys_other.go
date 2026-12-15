@@ -63,3 +63,20 @@ func SndFile(path string, repeats, silenceUs int) int              { return notS
 func SndState() (state, result int)                                { return 0, notSupported }
 func SndStop()                                                     {}
 func SndData(b []byte, repeats, silenceUs int) int                 { return notSupported }
+
+func UndRecSize() int                              { return 0 }
+func UndOpen() int                                 { return notSupported }
+func UndStart() int                                { return notSupported }
+func UndTake(buf []byte) int                       { return notSupported }
+func UndCancel()                                   {}
+func UndClose()                                    {}
+func CmOpen() int                                  { return notSupported }
+func CmWatch() int                                 { return notSupported }
+func CmNext(ev *[7]uint32) bool                    { return false }
+func CmDropped() uint32                            { return 0 }
+func CmCount() int                                 { return notSupported }
+func CmInfo(index uint32) (id, subs uint32, r int) { return 0, 0, notSupported }
+func CmGet(kind int, conn, sub, attr uint32) int   { return notSupported }
+func CmTake(buf []byte) (v, n int)                 { return 0, 0 }
+func CmCancel()                                    {}
+func CmClose()                                     {}

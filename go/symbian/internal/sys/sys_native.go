@@ -59,6 +59,22 @@ int gs_snd_file(const char *path, int len, int repeats, int silenceUs);
 int gs_snd_data(const void *data, int len, int repeats, int silenceUs);
 int gs_snd_state(int *result);
 void gs_snd_stop(void);
+int gs_und_rec_size(void);
+int gs_und_open(void);
+int gs_und_start(void);
+int gs_und_take(void *out, int max);
+void gs_und_cancel(void);
+void gs_und_close(void);
+int gs_cm_open(void);
+int gs_cm_watch(void);
+int gs_cm_next(unsigned *out);
+unsigned gs_cm_dropped(void);
+int gs_cm_count(void);
+int gs_cm_info(unsigned index, unsigned *id, unsigned *subs);
+int gs_cm_get(int kind, unsigned conn, unsigned sub, unsigned attr);
+int gs_cm_take(int *v, void *buf, int max);
+void gs_cm_cancel(void);
+void gs_cm_close(void);
 */
 import "C"
 
@@ -243,3 +259,41 @@ func SndState() (state, result int) {
 	return s, int(r)
 }
 func SndStop() { C.gs_snd_stop() }
+
+// Thread exits (runtime/undglue.cpp): one undertaker per process.
+func UndRecSize() int { return int(C.gs_und_rec_size()) }
+func UndOpen() int    { return int(C.gs_und_open()) }
+func UndStart() int   { return int(C.gs_und_start()) }
+
+// UndTake writes the dead thread's record into buf (UndRecSize bytes) and returns its size or an error code.
+func UndTake(buf []byte) int { return int(C.gs_und_take(ptr(buf), C.int(len(buf)))) }
+func UndCancel()             { C.gs_und_cancel() }
+func UndClose()              { C.gs_und_close() }
+
+// Connection Monitor (runtime/connmonglue.cpp): one monitor per process.
+func CmOpen() int  { return int(C.gs_cm_open()) }
+func CmWatch() int { return int(C.gs_cm_watch()) }
+
+// CmNext copies the oldest queued event (7 words) into ev and returns true, or false when none is queued.
+func CmNext(ev *[7]uint32) bool { return C.gs_cm_next((*C.uint)(unsafe.Pointer(&ev[0]))) != 0 }
+func CmDropped() uint32         { return uint32(C.gs_cm_dropped()) }
+func CmCount() int              { return int(C.gs_cm_count()) }
+
+// CmInfo returns the id and subconnection count of the connection at index (1-based).
+func CmInfo(index uint32) (id, subs uint32, r int) {
+	var i, s C.uint
+	r = int(C.gs_cm_info(C.uint(index), &i, &s))
+	return uint32(i), uint32(s), r
+}
+func CmGet(kind int, conn, sub, attr uint32) int {
+	return int(C.gs_cm_get(C.int(kind), C.uint(conn), C.uint(sub), C.uint(attr)))
+}
+
+// CmTake returns the completed request's number and copies its string or package bytes into buf.
+func CmTake(buf []byte) (v, n int) {
+	var x C.int
+	n = int(C.gs_cm_take(&x, ptr(buf), C.int(len(buf))))
+	return int(x), n
+}
+func CmCancel() { C.gs_cm_cancel() }
+func CmClose()  { C.gs_cm_close() }

@@ -60,9 +60,59 @@ enum {
   SYS_exit = 1, SYS_read = 3, SYS_write = 4, SYS_close = 6, SYS_getpid = 20, SYS_ioctl = 54, SYS__llseek = 140,
   SYS_sched_yield = 158, SYS_nanosleep = 162, SYS_fstat64 = 197, SYS_fcntl64 = 221, SYS_gettid = 224,
   SYS_exit_group = 248, SYS_clock_gettime = 263, SYS_openat = 322, SYS_mkdirat = 323, SYS_fstatat64 = 327,
-  SYS_unlinkat = 328, SYS_getrandom = 384, SYS_clock_gettime64 = 403
+  SYS_unlinkat = 328, SYS_getrandom = 384, SYS_clock_gettime64 = 403, SYS_getdents64 = 217
 };
 #define URANDOM_FD 0x7ffffff0   /* pseudo descriptor: reads come from gs_random (TRandom) */
+
+/* ---- directories: Open C's open() does not open a directory, so openat of a directory gives a pseudo
+ * descriptor DIR_FD0 + i over opendir(); getdents64 fills Linux dirent64 records from readdir(). ---- */
+static long lerr(void);
+struct gs_ocdirent { uint32_t d_fileno; uint16_t d_reclen; uint8_t d_type; uint8_t d_namlen; char d_name[256]; };
+extern void *opendir(const char *path);
+extern struct gs_ocdirent *readdir(void *dir);
+extern int closedir(void *dir);
+#define DIR_FD0 0x7fffff00
+#define MAX_DIRS 16
+static struct { void *dir; struct gs_ocdirent *pending; } g_dirs[MAX_DIRS];
+static int dir_index(long fd) {
+  long i = fd - DIR_FD0;
+  return (i >= 0 && i < MAX_DIRS && g_dirs[i].dir) ? (int)i : -1;
+}
+static long dir_open(const char *path) {
+  int i;
+  for (i = 0; i < MAX_DIRS; i++)
+    if (!g_dirs[i].dir) {
+      void *d = opendir(path);
+      if (!d) return lerr();
+      g_dirs[i].dir = d; g_dirs[i].pending = 0;
+      return DIR_FD0 + i;
+    }
+  return -24;   /* EMFILE */
+}
+/* Linux struct linux_dirent64: ino (8), off (8), reclen (2), type (1), name + NUL, padded to 8. */
+static long dir_getdents(int i, unsigned char *buf, unsigned long len) {
+  unsigned long n = 0;
+  for (;;) {
+    struct gs_ocdirent *e = g_dirs[i].pending ? g_dirs[i].pending : readdir(g_dirs[i].dir);
+    unsigned nl, rl; uint64_t ino; int64_t off; uint16_t r16; uint8_t ty;
+    g_dirs[i].pending = 0;
+    if (!e) return (long)n;
+    nl = e->d_namlen ? e->d_namlen : (unsigned)strlen(e->d_name);
+    rl = (19 + nl + 1 + 7) & ~7u;
+    if (n + rl > len) {
+      if (n == 0) return -22;   /* EINVAL: buffer too small */
+      g_dirs[i].pending = e;    /* readdir's buffer stays valid until the next readdir */
+      return (long)n;
+    }
+    ino = e->d_fileno ? e->d_fileno : 1; off = (int64_t)(n + rl);
+    r16 = (uint16_t)rl;
+    ty = (e->d_type == 4 || e->d_type == 8) ? e->d_type : 0;   /* DT_DIR, DT_REG; else unknown: Go calls lstat */
+    memset(buf + n, 0, rl);
+    memcpy(buf + n, &ino, 8); memcpy(buf + n + 8, &off, 8); memcpy(buf + n + 16, &r16, 2); buf[n + 18] = ty;
+    memcpy(buf + n + 19, e->d_name, nl);
+    n += rl;
+  }
+}
 
 /* Open C errno -> Linux errno: 1..34 are the same (both from V7 Unix); a few others differ. */
 static long lerr(void) {
@@ -130,19 +180,28 @@ long gosym_linux_syscall(long nr, long a0, long a1, long a2, long a3, long a4, l
     case SYS_read:
       if (a0 == 0) return 0;                                       /* stdin: end of file */
       if (a0 == URANDOM_FD) { gs_random((unsigned char *)a1, (unsigned)a2); return a2; }
+      if (dir_index(a0) >= 0) return -21;                         /* EISDIR */
       { int r = read((int)a0, (void *)a1, (size_t)a2); return r < 0 ? lerr() : r; }
     case SYS_close:
       if (is_stdio(a0) || a0 == URANDOM_FD) return 0;
+      { int i = dir_index(a0); if (i >= 0) { closedir(g_dirs[i].dir); g_dirs[i].dir = 0; g_dirs[i].pending = 0; return 0; } }
       return close((int)a0) < 0 ? lerr() : 0;
     case SYS_openat: {                                             /* (dirfd, path, flags, mode): dirfd ignored */
       const char *path = (const char *)a1; int fd;
       if (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random")) return URANDOM_FD;
+      if (a2 & 040000) return dir_open(path);                     /* O_DIRECTORY */
       fd = open(path, oflags(a2), (int)a3);
-      return fd < 0 ? lerr() : fd;
+      if (fd < 0) return lerr();
+      if ((a2 & 3) == 0) {                                         /* Open C also opens a directory: list it instead */
+        struct stat s;
+        if (fstat(fd, &s) == 0 && S_ISDIR(s.st_mode)) { close(fd); return dir_open(path); }
+      }
+      return fd;
     }
     case SYS_fstat64: {
       struct stat s;
       if (is_stdio(a0) || a0 == URANDOM_FD) { memset((void *)a1, 0, 104); ((unsigned char *)a1)[17] = 0x20; return 0; }  /* S_IFCHR */
+      if (dir_index(a0) >= 0) { uint32_t m = 040755; memset((void *)a1, 0, 104); memcpy((unsigned char *)a1 + 16, &m, 4); return 0; }
       if (fstat((int)a0, &s) < 0) return lerr();
       lstat_out(&s, (unsigned char *)a1); return 0;
     }
@@ -154,10 +213,16 @@ long gosym_linux_syscall(long nr, long a0, long a1, long a2, long a3, long a4, l
     case SYS__llseek: {                                            /* (fd, off_hi, off_lo, result*, whence) */
       off_t r;
       if (is_stdio(a0) || a0 == URANDOM_FD) return -L_ESPIPE;
+      if (dir_index(a0) >= 0) return -L_ESPIPE;
       r = lseek((int)a0, (off_t)(((uint64_t)(uint32_t)a1 << 32) | (uint32_t)a2), (int)a4);
       if (r < 0) return lerr();
       { int64_t v = (int64_t)r; memcpy((void *)a3, &v, 8); }
       return 0;
+    }
+    case SYS_getdents64: {                                         /* (fd, buf, len) */
+      int i = dir_index(a0);
+      if (i < 0) return -20;                                       /* ENOTDIR */
+      return dir_getdents(i, (unsigned char *)a1, (unsigned long)a2);
     }
     case SYS_fcntl64: return 0;                                    /* F_GETFL/F_SETFD...: nothing to do */
     case SYS_ioctl: return -L_ENOTTY;

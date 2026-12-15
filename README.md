@@ -59,7 +59,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`).
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -139,7 +139,7 @@ d607dec"`). gosym sets them at link time (native backend, programs that import `
 | HTTP/2, connection reuse | native with `nethttp = "go"` (section "HTTP/2") |
 | HTTP/3 (QUIC) | native with `nethttp = "go"` and quic-go (section "UDP and HTTP/3") |
 | Console control | A form feed (`\f`) in the output clears the console (`CConsoleBase::ClearScreen`). No key input (`os.Stdin` is end of file) |
-| Directory listing | Not yet |
+| Directory listing (`os.ReadDir`, `File.ReadDir`) | native: yes (`opendir`/`readdir` of Open C behind `getdents64`). wasm: no |
 | `os.Stdin` | End of file |
 
 ## Symbian packages (pure Go)
@@ -155,7 +155,8 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 | `gosym/symbian/ipc` | Client/server IPC. Server: `Serve(name)`, `Events()` (Opened, Request, Closed), `Message` with `Int`, `Read`, `Write`, `WriteInt`, `MaxLen`, `ClientSID`, `HasCapability`, `Complete` (now or later). Client: `Connect`/`Dial` (starts the server EXE), `Call`/`Start`+`Wait` with `Int`, `In`, `Out` arguments. `Rendezvous` for servers started on demand |
 | `gosym/symbian/metrics` | expvar-like numbers in P&S: `Counter(name)` with `Add`/`Set`, `Start(interval)`, `Publish`. The runtime's numbers (uptime, heap, allocations) are always included |
 | `gosym/symbian/metrics/auto` | `import _ "gosym/symbian/metrics/auto"`: publish the runtime numbers every 2 s, no code |
-| `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability |
+| `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability. `WatchExits`: the end of every thread on the phone (panic category and reason, kill and terminate reasons, full thread name, process SID) through the kernel's undertaker; no capability. Section "System events" |
+| `gosym/symbian/connmon` | The Connection Monitor server: `Connections`, attributes (`Int`, `Uint`, `Bool`, `String`, `Package`, `Info`: access point, APN, bearer, status, data volumes, start time, client UIDs), events (`Watch`, `Next`: connection created/deleted, status, bearer, network status and registration, signal strength, packet data availability). No capability. Section "System events" |
 | `gosym/symbian/cbs` | Cell broadcast (3GPP TS 23.041): `Open` a receiver (topics, or all), `Next` gives whole messages (pages joined, repeats dropped, GSM 7-bit / UCS-2 / 8-bit decoded, language), `NextPage` the raw 88-byte pages; `IsWarning` for the public warning range 4352-6399. No capability. Section "Cell broadcast" |
 | `gosym/symbian/hwrm` | Vibration (`Vibrate`, `StopVibra`, `VibraEnabled`) and lights (`LightOn`, `LightOff`, `LightBlink` of the display / keyboard) through S60's Hardware Resource Manager. No capability. Section "Alerts" |
 | `gosym/symbian/sound` | Tones (`Tone`, also dual), sound files (`File`) and sounds from memory (`Data`, `PCM16WAV`) through MMF, with volume, priority and preference, repeats; `Wait`, `Stop`, `Playing`. One sound at a time. Section "Alerts" |
@@ -581,6 +582,36 @@ Findings on the 5800 (qembian, 2026-12-15):
 - The End (red) key closes a gosym UI app; an app that must keep running (an alert receiver) has to stay alive or
   be started again [open].
 
+## System events (native backend)
+
+For logging what the phone does. `examples/gosyslog` shows all of it as one stream of log lines.
+
+**Thread exits** (`proc.WatchExits`, `Next`, `Close`): `RUndertaker` reports the end of every thread of every
+process, with exit type, reason, panic category, full name (`process[uid]instance::thread`) and the process SID.
+`Exit.Abnormal` is true for a panic, a termination and a kill with a reason other than 0. One watcher per process.
+The kernel completes only an outstanding request: a thread that ends while Go handles the previous record is not
+reported (Next starts the next request at once, so the gap is short). Verified in qembian 2026-12-15 (boot-time kills
+of `usbsvr`, `xnthemeserver`, `SATSERVER`, `mpmserver`, and normal ends).
+
+**Connection Monitor** (`connmon.Open`, `Watch`, `Next`, `Connections`, `Info`, attribute getters): events and
+attributes come from `CONNMONEXE.EXE` (in the 5800 ROM). The server's policy lets every client read and receive
+events; only stopping a connection needs NetworkServices and NetworkControl [Symbian^3 source, inferred the same on
+9.4]. Events are queued in the runtime (64 events; `Dropped` counts the rest). Network-wide attributes take a bearer
+id as the connection (`m.Int(connmon.BearerIdGSM, 0, connmon.AttrNetworkRegistration)`).
+- Verified in qembian 2026-12-15: open, `Connections` (0), the registration attribute.
+- [doubt] Events are not checked yet: the qembian seed never brings its WLAN connection up, so no connection event
+  came. Check on the S24 or a real phone.
+- `Open`, `Connections` (`GetConnectionInfo`) are synchronous calls: while the server is blocked, they block the whole
+  Go thread. Seen once in qembian after a WLAN start that never completed (a new session fixed it).
+
+**Publish & Subscribe system keys** need nothing new: `property.GetInt` and `property.Watch` on the category
+`0x101f75b6` (KUidSystemCategory) and the keys of `sacls.h` (phone power, SIM status, network status and strength,
+charger, battery, profile, software install). In qembian most of these keys read -19 [doubt: what the
+publisher means by it; not an error code from the read].
+
+**Log files**: components that use FLogger write to `C:\Logs\<dir>\` only when that folder exists. `os.Mkdir` makes
+it, `os.ReadDir` lists it.
+
 ## Limits
 
 - The worker thread has 80 KB of stack (the kernel maximum). wasm2c stops a program at call depth 200 with
@@ -600,6 +631,8 @@ Findings on the 5800 (qembian, 2026-12-15):
 | `runtime/e32glue.cpp` | `E32Main`, worker thread, console, debug log, clocks, sleep, random, arguments |
 | `runtime/hwrmglue.cpp` | Native backend: `CHWRMVibra` and `CHWRMLight` for `gosym/symbian/hwrm` |
 | `runtime/soundglue.cpp` | Native backend: `CMdaAudioToneUtility` and `CMdaAudioPlayerUtility` for `gosym/symbian/sound` (callbacks run in the Go thread's active scheduler while Go waits) |
+| `runtime/undglue.cpp` | Native backend: `RUndertaker` for `proc.WatchExits` |
+| `runtime/connmonglue.cpp` | Native backend: `RConnectionMonitor` for `gosym/symbian/connmon` (events through connmon's active object in the Go thread) |
 | `runtime/cbsglue.cpp` | Native backend: ETel's broadcast messaging subsession for `gosym/symbian/cbs` (through `etel.lib`'s `RTelSubSessionBase`) |
 | `runtime/uiglue.cpp` | `ui = true`: the Avkon app (own `E32Main`), the call pump and the event queue for `gosym/symbian/ui`; stand-ins in other builds |
 | `runtime/gosym-host.h` | The platform functions between the two files above |

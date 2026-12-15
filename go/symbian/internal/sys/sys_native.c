@@ -57,3 +57,19 @@ W int gs_snd_file(const char *p, int l, int r, int s) { (void)p; (void)l; (void)
 W int gs_snd_data(const void *d, int l, int r, int s) { (void)d; (void)l; (void)r; (void)s; return -5; }
 W int gs_snd_state(int *r) { *r = -5; return 0; }
 W void gs_snd_stop(void) {}
+W int gs_und_rec_size(void) { return 0; }
+W int gs_und_open(void) { return -5; }
+W int gs_und_start(void) { return -5; }
+W int gs_und_take(void *o, int m) { (void)o; (void)m; return -5; }
+W void gs_und_cancel(void) {}
+W void gs_und_close(void) {}
+W int gs_cm_open(void) { return -5; }
+W int gs_cm_watch(void) { return -5; }
+W int gs_cm_next(unsigned *o) { (void)o; return 0; }
+W unsigned gs_cm_dropped(void) { return 0; }
+W int gs_cm_count(void) { return -5; }
+W int gs_cm_info(unsigned x, unsigned *i, unsigned *s) { (void)x; *i = 0; *s = 0; return -5; }
+W int gs_cm_get(int k, unsigned c, unsigned s, unsigned a) { (void)k; (void)c; (void)s; (void)a; return -5; }
+W int gs_cm_take(int *v, void *b, int m) { (void)b; (void)m; *v = 0; return 0; }
+W void gs_cm_cancel(void) {}
+W void gs_cm_close(void) {}
