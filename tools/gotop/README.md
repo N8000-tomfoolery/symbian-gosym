@@ -28,8 +28,8 @@ gosym install tools/gotop          # then start it from the menu, or: sydb launc
 gosym package tools/gotop          # build/gotop.sisx for the phone
 ```
 
-Close gotop before you install it again: an install over the running app failed with -10254 (qembian
-2026-12-15). `gosym run` does not work for an app (`ui = true`; README "User interface").
+An install right after packaging can fail with -10254 in qembian; install again a minute later (gosym README, "User
+interface"). `gosym run` does not work for an app (`ui = true`; README "User interface").
 
 Verified in qembian (2026-12-15, with a test program that publishes metrics): overview with both programs, highlight
 kept across refreshes, details by key, Back, the menu (sorting changes the offered items), "Ended" after the other

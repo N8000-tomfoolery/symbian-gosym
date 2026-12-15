@@ -1,8 +1,7 @@
 # Design: a UI library for gosym (Avkon)
 
-Status (2026-12-15): step 1 done and most of step 2 (title, list, menu, softkeys, notes, events), verified in
-qembian with `examples/goui`. Step 3 done too (`tools/gotop` is an app). Open: queries, the
-text view. Markers: [verified] (with the evidence), [inferred] (best
+Status (2026-12-15): steps 1 to 3 done, verified in qembian with `examples/goui` and `tools/gotop`: title, list,
+text view, menu, softkeys, notes, the three queries, events. Next: step 4 when an app needs it. Markers: [verified] (with the evidence), [inferred] (best
 guess, with the reason), [doubt] (open question).
 
 ## Goal
@@ -46,7 +45,7 @@ CGsAppUi::Exit  <-------- call "exit" ---------------  Go main returns
 - Go never touches an Avkon object. Every UI action is a call record in a queue. The worker signals the pump's
   `TRequestStatus` with `RThread::RequestComplete` (the worker keeps a handle to the main thread).
 - The pump runs on the main thread's active scheduler, so it runs between key and pointer events. A modal dialog
-  (query, note with wait) runs its own nested scheduler: the pump still runs during it [inferred: nested
+  (query, note with wait) runs its own nested scheduler: the pump still runs during it [verified in step 2; first guess: nested
   `CActiveSchedulerWait` services all active objects], so Go calls made during a dialog do not block.
 - Calls with a result (a text query, a list query) return a request id. Go waits with `sys.Await`, as for IPC.
 - Events from the UI (menu command, list selection, Exit softkey, focus change) go into a queue under the same lock
@@ -140,10 +139,21 @@ The `gosym` script has uncommitted changes of another session (the `gc` option).
 - [doubt] At start the log shows two PlatSec warnings (ReadDeviceData, a P&S Get by the app's main thread). The app
   works. Probably Avkon start-up code [inferred]; check whether hello5800 shows the same.
 
+## Results of step 2 (qembian, 2026-12-15)
+
+- [verified] The pump runs while a modal query waits in its nested scheduler: the clock goroutine's `SetTitle` calls
+  completed every second while a text query was open (goui log "title during dialog: <nil>").
+- [verified] `AskText` (OK, typed text), `Confirm` (Yes, No), `Choose` (an option, Cancel = `ErrCancel`).
+- [verified] A typed `ö` reaches Go as 2 bytes (correct UTF-8). The debug log shows it as `Ã¶`: the log path
+  (`gs_log` -> RDebug -> serial log) encodes twice, not the UI.
+- [verified] The text view: read-only editor, scrolls with up and down. Without a skin background context it drew
+  green text on white; with `CAknsBasicBackgroundControlContext` and the skin's text colour (`QsnTextColors` CG6)
+  it matches the list. Margins must be set before the editor gets its size.
+- [doubt] The scroll bar thumb of the text view does not move when the text scrolls (`MoveDisplayL` +
+  `UpdateScrollBarsL`, which works through a `CIdle` in the editor). Cosmetic.
+
 ## Open doubts
 
-- [doubt] Does the pump active object run while a modal dialog waits (nested scheduler)? Step 2 checks it with a
-  query that stays open while Go updates the title.
 - [doubt] Is 8 KB enough for the main thread with the pump and the dialogs? The C++ side stays small; if not, raise
   `iStackSize` (E32 header offset 0x40) after the build, like `scripts/e32-setcap.py` patches the capabilities
   (same header CRC rule).
@@ -157,5 +167,7 @@ The `gosym` script has uncommitted changes of another session (the `gc` option).
   EXE is on C: and its resources on E:, KERN-EXEC 3 when both are on E: (qembian 2026-12-15, `sydb catch`). Through
   `sydb launch` it works. Not known whether hand-written Avkon apps (hello5800) behave the same. `gosym run`
   refuses `ui = true` for now.
-- [inferred] An install over the running app failed with -10254 (the installer log says CertificateValidationError);
-  after the app was closed the same package installed. The file in use is the probable cause.
+- [inferred] Installs right after packaging failed with -10254 (installer log: CertificateValidationError); the same
+  package installed a minute later (once the app was running at the first try, once it was not). The package is signed with a certificate
+  made at packaging time, and the phone's clock was about 30 s behind the PC (Go's UTC time in the title against
+  the PC), so the certificate is not yet valid on the phone. (First guess, the app file in use: wrong.)

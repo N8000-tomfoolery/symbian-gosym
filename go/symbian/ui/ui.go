@@ -1,6 +1,6 @@
-// Package ui gives a gosym program an S60 user interface (Avkon): the title, a list, the Options menu, softkeys
-// and notes. The project needs ui = true in gosym.toml (tinygo-native); the app then has a window instead of
-// the console, and fmt output goes only to the debug log.
+// Package ui gives a gosym program an S60 user interface (Avkon): the title, a list or a read-only text view, the
+// Options menu, softkeys, notes and queries (AskText, Confirm, Choose). The project needs ui = true in gosym.toml
+// (tinygo-native); the app then has a window instead of the console, and fmt output goes only to the debug log.
 //
 //	func main() {
 //		ui.Run(func(app *ui.App) error {
@@ -43,6 +43,10 @@ const (
 	opCurrent    = 6
 	opSoftkeys   = 7
 	opExit       = 8
+	opText       = 9
+	opAskText    = 10
+	opConfirm    = 11
+	opChoose     = 12
 )
 
 // Kind is the kind of an Event.
@@ -139,8 +143,11 @@ func Run(f func(app *App) error) error {
 	return f(a)
 }
 
-func (a *App) call(op, arg int, b []byte) (int, error) {
-	id := sys.UICall(op, arg, b)
+func (a *App) call(op, arg int, b []byte) (int, error) { return a.callOut(op, arg, b, nil) }
+
+// callOut is call with a buffer for a text result (the result is then its length).
+func (a *App) callOut(op, arg int, b, out []byte) (int, error) {
+	id := sys.UICall(op, arg, b, out)
 	if id < 0 {
 		if id == -5 {
 			return 0, ErrNoUI
@@ -149,7 +156,7 @@ func (a *App) call(op, arg int, b []byte) (int, error) {
 	}
 	r, _ := sys.AwaitPoll(func() int { return sys.UIPoll(id) }, time.Time{})
 	sys.UIRelease(id)
-	_ = b // the main thread read b in place: keep it alive until here
+	_, _ = b, out // the main thread used them in place: keep them alive until here
 	return r, sys.Err("ui call", r)
 }
 
@@ -214,6 +221,64 @@ func (a *App) Note(kind NoteKind, text string) error {
 func (a *App) Quit() error {
 	_, err := a.call(opExit, 0, nil)
 	return err
+}
+
+// SetText shows a read-only text view (up and down scroll it) instead of the list. List.SetItems shows the list
+// again.
+func (a *App) SetText(s string) error {
+	_, err := a.call(opText, 0, []byte(s))
+	return err
+}
+
+// ErrCancel is returned by AskText and Choose when the user cancels.
+var ErrCancel = errors.New("ui: cancelled")
+
+// AskText asks for a line of text (at most max characters; 0: 256), starting with initial.
+func (a *App) AskText(prompt, initial string, max int) (string, error) {
+	if max <= 0 {
+		max = 256
+	}
+	out := make([]byte, max*3) // UTF-8: at most 3 bytes per character of the phone's 16-bit text
+	n, err := a.callOut(opAskText, max, []byte(clean(prompt)+"\t"+clean(initial)), out)
+	if isCancel(err) {
+		return "", ErrCancel
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(out[:n]), nil
+}
+
+// Confirm asks a yes/no question.
+func (a *App) Confirm(question string) (bool, error) {
+	r, err := a.call(opConfirm, 0, []byte(question))
+	return r == 1, err
+}
+
+// Choose lets the user pick one of options in a popup list; it returns the index.
+func (a *App) Choose(heading string, options ...string) (int, error) {
+	if len(options) == 0 {
+		return -1, errors.New("ui: Choose needs options")
+	}
+	var b strings.Builder
+	b.WriteString(clean(heading))
+	for _, o := range options {
+		b.WriteByte('\n')
+		b.WriteString(clean(o))
+	}
+	r, err := a.call(opChoose, 0, []byte(b.String()))
+	if isCancel(err) {
+		return -1, ErrCancel
+	}
+	if err != nil {
+		return -1, err
+	}
+	return r, nil
+}
+
+func isCancel(err error) bool {
+	e, ok := err.(*sys.Error)
+	return ok && e.Code == -3
 }
 
 // List is the app's list view.

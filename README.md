@@ -92,6 +92,7 @@ console = true            # text console window on the phone
 heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap)
 iap = 0                   # native networking: access point id; 0 = the phone asks at the first network use
 nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (Go's own: HTTP/2; section "HTTP/2")
+gc = "conservative"       # native: TinyGo's GC; "precise" for programs with many goroutines or random data (section "Memory")
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
@@ -264,6 +265,30 @@ cloudflare-quic.com; later requests on the same QUIC connection in about 120 ms)
 `net.PacketConn` (without `SyscallConn`, see the example): `UDPConn.SyscallConn` returns an error, which quic-go's
 optimized path treats as fatal. QUIC's TLS runs in the program (Go's `crypto/tls`), not in the phone's TLS stack.
 
+## Memory (native backend)
+
+- The Go heap is one region that TinyGo maps at start: the largest power of two at or below `heap_mb`/4 (Symbian
+  commits it at once). `heap_mb = 64` and `96` give 16 MB, `128` gives 32 MB. The 5800 has 128 MB RAM in total.
+- `gc = "precise"` in `gosym.toml` (default `"conservative"`): TinyGo's precise GC knows which words of a heap
+  object are pointers. On 32 bits this matters: with the conservative GC every word that looks like an address in
+  the heap counts as a pointer, and random data (TLS records, QUIC packets, the P-256 table in `.data`) hits a
+  16 MB heap in a 4 GB address space often.
+- Goroutine stacks (patch 6 of `runtime/tinygo-patches.sh`): TinyGo scanned a goroutine stack as a whole object,
+  all of it, also the stale area below the stack pointer and the stacks of ended goroutines that something still
+  pointed to. Old frames then kept old objects alive, among them other dead stacks: a web that grew with every
+  goroutine. Found with HTTP/3 (quic-go): about 1 MB per QUIC connection and 140 KB per request stayed on the
+  heap; gc Go and 64-bit TinyGo stayed flat. gosym now allocates goroutine stacks as pointer-free objects and the
+  runtime scans only the part in use of each live goroutine (from the current or saved stack pointer up), and an
+  ending goroutine's stack is cleared. This needs `gc = "precise"`; with the conservative GC only the clearing
+  helps.
+- Verified 2026-12-15: an in-process HTTP/3 client and server (32-bit ARM, `qemu-arm`) stay at 1.8 MB over four
+  connections (before: +0.9 MB per connection, never freed); on the phone see `examples/gohttp3`.
+- Other TinyGo differences seen on the way: `runtime.NumGoroutine` was a stub (patch 5); `sync.Pool` never drops
+  items (bounded, not a leak); `net/http`'s client `Timeout` kept each request reachable for the timeout with the
+  old stack scanning.
+- How it was found: `metrics` (heap, objects, goroutines), then gdb on the 32-bit ARM build under `qemu-arm -g`,
+  walking TinyGo's heap metadata (16-byte blocks, 2 state bits each) for references to old objects.
+
 ## Speed
 
 Benchmark (sha256 of 32 MB, 1 M map updates, sort of 1 M ints, explicit GC), ms, in qembian. QEMU's TCG is not the
@@ -370,7 +395,8 @@ with 0 failed.
 ## User interface (ui = true)
 
 With `ui = true` in `gosym.toml` (native backend only) the program is an S60 app with a window: status pane with
-the title, a list, softkeys Options/Exit, the Options menu. It has no console; `fmt` output goes to the debug log.
+the title, a list or a text view, softkeys Options/Exit, the Options menu, notes and queries. It has no console;
+`fmt` output goes to the debug log.
 
 ```go
 ui.Run(func(app *ui.App) error {
@@ -398,15 +424,22 @@ How it works (`runtime/uiglue.cpp`; design and plan: `DESIGN-UI.md`):
 - Events (menu command, row highlighted or opened, Exit, Back) come back through a queue to `app.Events()`.
 - gosym generates the app and registration resources (caption = `name`) and links the Avkon libraries.
 - Rows: a tap on a row highlights it (`Select`); a tap on the highlighted row or the select key opens it (`Open`).
+- `app.SetText(s)` shows a read-only text view (up and down scroll it); `List().SetItems` shows the list again.
+- Queries wait for the user (only the calling goroutine waits): `AskText(prompt, initial, max)` gives the text,
+  `Confirm(question)` yes or no, `Choose(heading, options...)` an index; cancel gives `ui.ErrCancel`. Go's other
+  calls still run while a query is open.
 - The system can still close the app (task list, out of memory): then the app ends without an `Exit` event.
 - Start it through the app launcher: `gosym install DIR`, then the menu or `sydb launch UID3`. Started as a plain
   process (`sydb run`, so `gosym run`) the app dies in `CAknAppUi::BaseConstructL`; `gosym run` refuses `ui = true`.
   An app gets no command line arguments.
-- Close the app before `gosym install` installs it again (over the running app: -10254).
+- `gosym install` right after `gosym package` can fail with -10254 (CertificateValidationError): the package is
+  signed with a certificate made at that moment, and the emulated phone's clock is behind the PC [inferred]. The
+  same package installs a minute later.
 
 Verified in qembian (2026-12-15, `examples/goui`): title (also updated from a goroutine every second), list in
 both styles, highlight, select and open by key and by tap, notes, the Options menu, the Back and Exit softkeys,
-Quit. `sydb ui` reads the title, softkeys and rows, so the app can be tested by script. Not tested on the real 5800.
+Quit, the text view (scrolling by key), the three queries with OK and cancel, UTF-8 text from a query (`ö` = 2
+bytes), title updates from Go while a query is open. `sydb ui` reads the title, softkeys and rows, so the app can be tested by script. Not tested on the real 5800.
 
 ## Limits
 
