@@ -48,6 +48,7 @@ const (
 	opAskText    = 10
 	opConfirm    = 11
 	opChoose     = 12
+	opForeground = 13
 )
 
 // Kind is the kind of an Event.
@@ -224,6 +225,23 @@ func (a *App) Quit() error {
 // again.
 func (a *App) SetText(s string) error {
 	_, err := a.call(opText, 0, []byte(s))
+	return err
+}
+
+// Foreground brings the app to the front and wakes the screen (an alarm, a call). With stay, it stays above other
+// apps until Background (as the phone's own alarm notes do).
+func (a *App) Foreground(stay bool) error {
+	arg := 1
+	if stay {
+		arg = 2
+	}
+	_, err := a.call(opForeground, arg, nil)
+	return err
+}
+
+// Background sends the app behind the others.
+func (a *App) Background() error {
+	_, err := a.call(opForeground, 0, nil)
 	return err
 }
 

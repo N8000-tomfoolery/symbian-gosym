@@ -47,3 +47,13 @@ W int gs_cbs_start(void) { return -5; }
 W int gs_cbs_take(void *o, int m, int *f) { (void)o; (void)m; *f = 0; return 0; }
 W void gs_cbs_cancel(void) {}
 W void gs_cbs_close(void) {}
+W int gs_vibra_start(int m, int i) { (void)m; (void)i; return -5; }
+W int gs_vibra_stop(void) { return -5; }
+W int gs_vibra_enabled(void) { return -5; }
+W int gs_light(int t, int m, int d, int i, int a, int b) { (void)t; (void)m; (void)d; (void)i; (void)a; (void)b; return -5; }
+W int gs_snd_settings(int v, int p, int f) { (void)v; (void)p; (void)f; return -5; }
+W int gs_snd_tone(int a, int b, int u, int r, int s) { (void)a; (void)b; (void)u; (void)r; (void)s; return -5; }
+W int gs_snd_file(const char *p, int l, int r, int s) { (void)p; (void)l; (void)r; (void)s; return -5; }
+W int gs_snd_data(const void *d, int l, int r, int s) { (void)d; (void)l; (void)r; (void)s; return -5; }
+W int gs_snd_state(int *r) { *r = -5; return 0; }
+W void gs_snd_stop(void) {}

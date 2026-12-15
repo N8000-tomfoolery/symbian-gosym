@@ -1,0 +1,8 @@
+# gosym project file (../../README.md): an alert in Go: ui.Foreground, sound, hwrm (and cbs: a warning brings it up).
+name = "goalert"
+uid3 = "0xe5800aa3"
+compiler = "tinygo-native"
+capabilities = []
+ui = true
+heap_mb = 8
+version = "1.0.0"

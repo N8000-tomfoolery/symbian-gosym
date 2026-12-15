@@ -49,6 +49,16 @@ int gs_cbs_start(void);
 int gs_cbs_take(void *out, int max, int *format);
 void gs_cbs_cancel(void);
 void gs_cbs_close(void);
+int gs_vibra_start(int ms, int intensity);
+int gs_vibra_stop(void);
+int gs_vibra_enabled(void);
+int gs_light(int target, int mode, int duration, int intensity, int onMs, int offMs);
+int gs_snd_settings(int volume, int priority, int pref);
+int gs_snd_tone(int f1, int f2, int us, int repeats, int silenceUs);
+int gs_snd_file(const char *path, int len, int repeats, int silenceUs);
+int gs_snd_data(const void *data, int len, int repeats, int silenceUs);
+int gs_snd_state(int *result);
+void gs_snd_stop(void);
 */
 import "C"
 
@@ -201,3 +211,35 @@ func CbsTake(buf []byte) (n, format int) {
 }
 func CbsCancel() { C.gs_cbs_cancel() }
 func CbsClose()  { C.gs_cbs_close() }
+
+// HWRM (runtime/hwrmglue.cpp).
+func VibraStart(ms, intensity int) int { return int(C.gs_vibra_start(C.int(ms), C.int(intensity))) }
+func VibraStop() int                   { return int(C.gs_vibra_stop()) }
+func VibraEnabled() int                { return int(C.gs_vibra_enabled()) }
+func Light(target, mode, duration, intensity, onMs, offMs int) int {
+	return int(C.gs_light(C.int(target), C.int(mode), C.int(duration), C.int(intensity), C.int(onMs), C.int(offMs)))
+}
+
+// Sound (runtime/soundglue.cpp).
+func SndSettings(volume, priority, pref int) int {
+	return int(C.gs_snd_settings(C.int(volume), C.int(priority), C.int(pref)))
+}
+func SndTone(f1, f2, us, repeats, silenceUs int) int {
+	return int(C.gs_snd_tone(C.int(f1), C.int(f2), C.int(us), C.int(repeats), C.int(silenceUs)))
+}
+func SndFile(path string, repeats, silenceUs int) int {
+	p, n := cstr(path)
+	return int(C.gs_snd_file(p, n, C.int(repeats), C.int(silenceUs)))
+}
+
+func SndData(b []byte, repeats, silenceUs int) int {
+	return int(C.gs_snd_data(ptr(b), C.int(len(b)), C.int(repeats), C.int(silenceUs)))
+}
+
+// SndState returns 1 while a sound runs, else 0 and the sound's result.
+func SndState() (state, result int) {
+	var r C.int
+	s := int(C.gs_snd_state(&r))
+	return s, int(r)
+}
+func SndStop() { C.gs_snd_stop() }

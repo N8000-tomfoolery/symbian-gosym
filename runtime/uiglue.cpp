@@ -76,6 +76,7 @@ enum TUiOp {
   EOpAskText = 10,   // text = "prompt\tinitial"; a = maximum length; result: the text (out), KErrCancel when cancelled
   EOpConfirm = 11,   // text: a yes/no query; result 1 yes, 0 no
   EOpChoose = 12,    // text = "heading\noption\noption..."; result: the chosen index, KErrCancel when cancelled
+  EOpForeground = 13, // a = 1 to the front (a = 2: and stay above other apps), 0 to the back
 };
 // Events (UI -> Go).
 enum TUiEv { EEvCommand = 1, EEvSelect = 2, EEvOpen = 3, EEvExit = 4, EEvBack = 5 };
@@ -412,6 +413,13 @@ public:
         return yes ? 1 : 0;
       }
       case EOpChoose: return ChooseL(text);
+      case EOpForeground: {
+        RWindowGroup& wg = iEikonEnv->RootWin();
+        if (c.iA == 0) { wg.SetOrdinalPosition(-1, ECoeWinPriorityNormal); return KErrNone; }
+        wg.SetOrdinalPosition(0, c.iA == 2 ? ECoeWinPriorityAlwaysAtFront : ECoeWinPriorityNormal);
+        User::ResetInactivityTime();   // wakes the screen and keeps the screen saver away
+        return KErrNone;
+      }
     }
     return KErrNotSupported;
   }

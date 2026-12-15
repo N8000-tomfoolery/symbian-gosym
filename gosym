@@ -270,6 +270,7 @@ go_to_native() {
   put "$G/runtime/net.cpp" "$S/src/net.cpp"; put "$G/runtime/symrt.cpp" "$S/src/symrt.cpp"
   put "$G/runtime/uiglue.cpp" "$S/src/uiglue.cpp"
   put "$G/runtime/cbsglue.cpp" "$S/src/cbsglue.cpp"
+  put "$G/runtime/hwrmglue.cpp" "$S/src/hwrmglue.cpp"; put "$G/runtime/soundglue.cpp" "$S/src/soundglue.cpp"
   local x h
   for x in $XSRC; do
     [ -f "$P/$x" ] || die "sources: no file $P/$x"
@@ -415,10 +416,10 @@ privileged() {
 symdev_project() {
   local t=$B/rt sources="e32glue.cpp wasi.c app.c wasm-rt-impl.c wasm-rt-mem-impl.c"
   local libs="euser.lib libc.lib libm.lib libpthread.lib charconv.lib random.lib hal.lib"
-  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib etel.lib"; fi
+  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib"; fi
   local res=""
   if [ "$UI" = true ]; then
-    libs="$libs apparc.lib cone.lib eikcore.lib eikcoctl.lib eikctl.lib eikdlg.lib avkon.lib bafl.lib gdi.lib egul.lib aknskins.lib etext.lib"
+    libs="$libs apparc.lib cone.lib eikcore.lib eikcoctl.lib eikctl.lib eikdlg.lib avkon.lib bafl.lib gdi.lib egul.lib aknskins.lib etext.lib ws32.lib"
     ui_resources
     res="SOURCEPATH ..\\data
 START RESOURCE $NAME.rss

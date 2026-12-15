@@ -1,0 +1,8 @@
+# gosym project file (../../README.md): self-test of gosym/symbian/hwrm and gosym/symbian/sound.
+name = "gohw"
+uid3 = "0xe5800a9f"
+compiler = "tinygo-native"
+capabilities = []
+console = true
+heap_mb = 16
+version = "1.0.0"
