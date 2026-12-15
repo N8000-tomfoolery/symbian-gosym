@@ -122,6 +122,10 @@ func SetIAP(id int) { iapChoice = id }
 // IAP returns the access point of the running connection, 0 when the connection is not up.
 func IAP() int { return int(C.gs_net_iap()) }
 
+// LocalIP returns the phone's IPv4 address on the connection (starting it if needed), for example to show where a
+// server on the phone can be reached.
+func LocalIP() (netip.Addr, error) { return netdev{}.Addr() }
+
 // NetUp starts the connection now (with the access point query if no IAP is set) and returns its IAP. Network
 // calls do this on their own; call it to choose when the query appears.
 // One connection start and one DNS lookup at a time: net.cpp has one RConnection and one RHostResolver, and a
