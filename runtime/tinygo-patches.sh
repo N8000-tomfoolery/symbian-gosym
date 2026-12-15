@@ -54,3 +54,11 @@ perl -0pi -e 's{return 0, 0, errors\.New\("WriteMsgUDP not implemented"\)}{if ad
 for m in gosymReadFrom gosymWriteTo; do grep -q "$m" "$f" || fail "udpsock.go: $m not patched in"; done
 [ "$(grep -c 'not implemented' "$f")" = 1 ] || fail "udpsock.go: unexpected 'not implemented' left (only SyscallConn should stay)"
 
+# 5. runtime.NumGoroutine counts the live goroutines (TinyGo's returns 1): the list of patch 2.
+printf '\n// gosym: the number of live goroutines (runtime.NumGoroutine).\nfunc NumTasks() int {\n\tn := 0\n\tfor t := allTasks; t != nil; t = t.AllNext {\n\t\tn++\n\t}\n\treturn n\n}\n' >> "$src/internal/task/task_stack.go"
+f=$src/runtime/debug.go
+own "$f"
+perl -0pi -e 's{func NumGoroutine\(\) int \{\n\treturn 1\n\}}{func NumGoroutine() int {\n\treturn task.NumTasks()\n}}' "$f"
+perl -0pi -e 's{\Apackage runtime\n}{package runtime\n\nimport "internal/task"\n}' "$f"
+grep -q 'return task.NumTasks()' "$f" || fail "runtime/debug.go: NumGoroutine not patched"
+

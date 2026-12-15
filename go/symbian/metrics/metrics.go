@@ -14,7 +14,7 @@
 //	key 0x100 + i   chunk i of a JSON object {"name": value, ...}, at most 250 bytes each
 //
 // Read them on the PC with `gosym metrics DIR` (qembian), or on the phone with diag5800's Publish & Subscribe page.
-// Runtime metrics (keys 1..7): uptime_s, heap_alloc, heap_sys, total_alloc, mallocs, frees, live_objects.
+// Runtime metrics (keys 1..8): uptime_s, heap_alloc, heap_sys, total_alloc, mallocs, frees, live_objects, goroutines.
 package metrics
 
 import (
@@ -47,7 +47,7 @@ var (
 	start   = time.Now()
 	nChunks = -1
 
-	uptime, heapAlloc, heapSys, totalAlloc, mallocs, frees, live *Metric
+	uptime, heapAlloc, heapSys, totalAlloc, mallocs, frees, live, goroutines *Metric
 )
 
 func init() {
@@ -58,6 +58,7 @@ func init() {
 	mallocs = Counter("mallocs")
 	frees = Counter("frees")
 	live = Counter("live_objects")
+	goroutines = Counter("goroutines") // gosym's TinyGo counts them (runtime.NumGoroutine)
 }
 
 // Counter registers a metric (or returns the one with this name). Use Add for counts and Set for gauges.
@@ -90,6 +91,7 @@ func Publish() error {
 	mallocs.Set(int64(ms.Mallocs))
 	frees.Set(int64(ms.Frees))
 	live.Set(int64(ms.Mallocs - ms.Frees))
+	goroutines.Set(int64(runtime.NumGoroutine()))
 
 	cat := property.Own()
 	mu.Lock()

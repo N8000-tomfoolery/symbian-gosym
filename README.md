@@ -336,6 +336,8 @@ goroutine 5 (sleeping):
 - Walks stop at `tinygo_startTask` (gdb can hang unwinding past it), at code without debug info, when a frame
   repeats, after 32 frames, and after the same function and line three times: a function that never returns (an
   endless loop such as `ipc.Server.pump`) need not save its return address, and gdb then unwinds into garbage.
+- `runtime.NumGoroutine()` counts the live goroutines (TinyGo's stub returns 1; patch 5 uses the same list), and
+  the metrics package publishes it as `goroutines`.
 - Value printers: strings as `"text"`, slices as `[]T len N cap M = {...}` (first 64 elements), interfaces as
   `(*errors.errorString) 0x...` (dynamic type from the type descriptor symbol), maps as `map N entries (key K bytes,
   value V bytes)` (TinyGo's DWARF has no key/value types for maps).
