@@ -1,0 +1,102 @@
+gosym: google.golang.org/protobuf v1.36.11 for TinyGo (gosym's native backend). See README.md in this directory.
+- internal/impl/pointer_unsafe.go: TinyGo's reflect has no NewAt (its panic says "reflect.New()"): make a *T
+  variable with reflect.New and store the pointer in it.
+- internal/impl/message.go: TinyGo's reflect has no Type.MethodByName; skip the XXX_OneofFuncs and
+  XXX_OneofWrappers lookups, which only code from protoc-gen-go before 1.4 (2020) needs.
+
+diff -ruN a/internal/impl/message.go b/internal/impl/message.go
+--- a/internal/impl/message.go
++++ b/internal/impl/message.go
+@@ -194,13 +194,7 @@
+ 
+ 	// Derive a mapping of oneof wrappers to fields.
+ 	oneofWrappers := mi.OneofWrappers
+-	methods := make([]reflect.Method, 0, 2)
+-	if m, ok := reflect.PtrTo(t).MethodByName("XXX_OneofFuncs"); ok {
+-		methods = append(methods, m)
+-	}
+-	if m, ok := reflect.PtrTo(t).MethodByName("XXX_OneofWrappers"); ok {
+-		methods = append(methods, m)
+-	}
++	methods := legacyOneofMethods(t) // TinyGo: none (no reflect.Type.MethodByName)
+ 	for _, fn := range methods {
+ 		for _, v := range fn.Func.Call([]reflect.Value{reflect.Zero(fn.Type.In(0))}) {
+ 			if vs, ok := v.Interface().([]any); ok {
+diff -ruN a/internal/impl/newat.go b/internal/impl/newat.go
+--- a/internal/impl/newat.go
++++ b/internal/impl/newat.go
+@@ -0,0 +1,10 @@
++//go:build !tinygo
++
++package impl
++
++import (
++	"reflect"
++	"unsafe"
++)
++
++func newAt(t reflect.Type, p unsafe.Pointer) reflect.Value { return reflect.NewAt(t, p) }
+diff -ruN a/internal/impl/newat_tinygo.go b/internal/impl/newat_tinygo.go
+--- a/internal/impl/newat_tinygo.go
++++ b/internal/impl/newat_tinygo.go
+@@ -0,0 +1,15 @@
++//go:build tinygo
++
++package impl
++
++import (
++	"reflect"
++	"unsafe"
++)
++
++// TinyGo's reflect has no NewAt: make a *T variable and store p in it.
++func newAt(t reflect.Type, p unsafe.Pointer) reflect.Value {
++	v := reflect.New(reflect.PointerTo(t)).Elem()
++	*(*unsafe.Pointer)(v.Addr().UnsafePointer()) = p
++	return v
++}
+diff -ruN a/internal/impl/oneof_methods.go b/internal/impl/oneof_methods.go
+--- a/internal/impl/oneof_methods.go
++++ b/internal/impl/oneof_methods.go
+@@ -0,0 +1,16 @@
++//go:build !tinygo
++
++package impl
++
++import "reflect"
++
++func legacyOneofMethods(t reflect.Type) []reflect.Method {
++	methods := make([]reflect.Method, 0, 2)
++	if m, ok := reflect.PtrTo(t).MethodByName("XXX_OneofFuncs"); ok {
++		methods = append(methods, m)
++	}
++	if m, ok := reflect.PtrTo(t).MethodByName("XXX_OneofWrappers"); ok {
++		methods = append(methods, m)
++	}
++	return methods
++}
+diff -ruN a/internal/impl/oneof_methods_tinygo.go b/internal/impl/oneof_methods_tinygo.go
+--- a/internal/impl/oneof_methods_tinygo.go
++++ b/internal/impl/oneof_methods_tinygo.go
+@@ -0,0 +1,9 @@
++//go:build tinygo
++
++package impl
++
++import "reflect"
++
++// TinyGo's reflect has no Type.MethodByName. Messages from protoc-gen-go 1.4 (2020) and later pass their oneof
++// wrappers in MessageInfo.OneofWrappers; only older generated code needs the XXX_ methods.
++func legacyOneofMethods(t reflect.Type) []reflect.Method { return nil }
+diff -ruN a/internal/impl/pointer_unsafe.go b/internal/impl/pointer_unsafe.go
+--- a/internal/impl/pointer_unsafe.go
++++ b/internal/impl/pointer_unsafe.go
+@@ -74,7 +74,7 @@
+ // AsValueOf treats p as a pointer to an object of type t and returns the value.
+ // It is equivalent to reflect.ValueOf(p.AsIfaceOf(t))
+ func (p pointer) AsValueOf(t reflect.Type) reflect.Value {
+-	return reflect.NewAt(t, p.p)
++	return newAt(t, p.p)
+ }
+ 
+ // AsIfaceOf treats p as a pointer to an object of type t and returns the value.

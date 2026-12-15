@@ -1,0 +1,11 @@
+# gosym project file (../../README.md): a gRPC client on the 5800 (grpc-go with gosym's module patches).
+name = "gogrpc"
+uid3 = "0xe5800ac7"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+console = true
+heap_mb = 64
+iap = 0
+nethttp = "go"
+gc = "precise"
+version = "1.0.0"

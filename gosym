@@ -229,6 +229,39 @@ tinygo_root() {   # tinygo_root TINYGO_STORE_PATH GO_STORE_PATH NETHTTP -> print
   fi
   echo "$root"
 }
+# Patched third-party modules (runtime/modpatches/: modules.tsv, README.md). When the project's module graph has a
+# module version listed there, TinyGo builds a patched copy of it (in gosym's cache) instead: a go.mod copy with
+# replace lines in the build directory, passed as GOFLAGS=-modfile. The project's go.mod and go.sum stay unchanged.
+# A module the project replaces itself is left alone. Usage: f=$(modpatch_goflags GO_STORE_PATH) || exit 1.
+modpatch_goflags() {   # modpatch_goflags GO_STORE_PATH -> "-modfile=FILE" or nothing
+  local go=$1 mods m v p h dir src cache mf reps=""
+  [ -f "$P/go.mod" ] || return 0
+  mods=$(cd "$P" && GOFLAGS= GOTOOLCHAIN=local "$go/bin/go" list -m -f '{{.Path}} {{.Version}}{{if .Replace}} replaced{{end}}' all 2>/dev/null) \
+    || { say "modpatches: 'go list -m all' failed; building without patched modules"; return 0; }
+  cache=${XDG_CACHE_HOME:-$HOME/.cache}/gosym/mods
+  while IFS=$'\t' read -r m v p; do
+    case $m in ''|'#'*) continue;; esac
+    grep -qx "$m $v" <<< "$mods" || continue
+    h=$(sha256sum < "$G/runtime/modpatches/$p" | cut -c1-8)
+    dir=$cache/$(tr '/' '_' <<< "$m")@$v-$h
+    if [ ! -f "$dir/.complete" ]; then
+      src=$(cd "$P" && GOFLAGS= GOTOOLCHAIN=local "$go/bin/go" mod download -json "$m@$v" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')
+      [ -d "$src" ] || die "modpatches: cannot download $m@$v"
+      [ -e "$dir" ] && chmod -R u+w "$dir"   # the module cache's files are read-only
+      rm -rf "$dir"; mkdir -p "$cache"; cp -r "$src" "$dir"; chmod -R u+w "$dir"
+      (cd "$dir" && git apply -p1 "$G/runtime/modpatches/$p") || die "modpatches: $p does not apply to $m@$v"
+      touch "$dir/.complete"
+    fi
+    reps+="replace $m $v => $dir"$'\n'
+    say "modpatches: $m $v, patched for TinyGo ($p)"
+  done < "$G/runtime/modpatches/modules.tsv"
+  [ -n "$reps" ] || return 0
+  mkdir -p "$B"; mf=$B/modpatch.mod
+  { cat "$P/go.mod"; printf '\n// gosym: runtime/modpatches\n%s' "$reps"; } > "$mf.new"
+  cmp -s "$mf.new" "$mf" && rm "$mf.new" || mv "$mf.new" "$mf"
+  if [ -f "$P/go.sum" ]; then cp "$P/go.sum" "${mf%.mod}.sum"; else : > "${mf%.mod}.sum"; fi
+  echo "-modfile=$mf"
+}
 go_to_native() {
   mkdir -p "$B/native/new" "$S/src" "$S/inc" "$S/group"
   local t=$(now) go tg llvm n=$B/native flags=() ts o s
@@ -263,7 +296,8 @@ go_to_native() {
   # debug = true: keep DWARF (gdb through sydb dbg, section "Debugging" of README.md) and optimise less.
   local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
   local bi; bi=$(build_info_ldflags "$tg" "$go")
-  (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 \
+  local mpf; mpf=$(modpatch_goflags "$go") || exit 1
+  (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 GOFLAGS=$mpf \
     tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${tags[@]}" -gc="$GC_MODE" "${dbg[@]}" ${bi:+"$bi"} \
       -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
   # Go's syscall package makes raw Linux system calls ("svc #0"). On Symbian svc is a Symbian kernel call:
@@ -275,7 +309,10 @@ go_to_native() {
     say "go -> ARM (tinygo-native): unchanged"
   else
     mv "$n/app-sym.ll.new" "$n/app-sym.ll"
-    "$llvm/bin/llc" -O2 -filetype=obj -relocation-model=static "$n/app-sym.ll" -o "$n/app.o"
+    # Label names: TinyGo names some basic blocks after whole interface method sets (reflect-heavy code such as
+    # protobuf makes names of several KB); llc refuses names longer than 1024 bytes by default.
+    "$llvm/bin/llc" -O2 -non-global-value-max-name-size=65536 -filetype=obj -relocation-model=static \
+      "$n/app-sym.ll" -o "$n/app.o"
     say "go -> ARM (tinygo-native): $(( $(stat -c %s "$n/app.o") / 1024 )) KB object, $(( $(now) - t )) s"
   fi
   rm -rf "$n/new" "$n/app-sym.ll.new"
@@ -547,12 +584,13 @@ test() {
   tg=$(nixpath tinygo); qemu=$(nixpath qemu); [ -n "$tg" ] && [ -n "$qemu" ] || die "cannot get nixpkgs#tinygo or #qemu"
   if [ -f "$P/gosym.toml" ]; then nethttp=$(sed -n -E 's/^[[:space:]]*nethttp[[:space:]]*=[[:space:]]*"?([a-z]+)"?.*/\1/p' "$P/gosym.toml" | head -1); fi
   root=$(tinygo_root "$tg" "$go" "${nethttp:-tinygo}")
+  local mpf; B=$P/build/gosym; mpf=$(modpatch_goflags "$go") || exit 1
   pkgs=$(cd "$P" && "$go/bin/go" list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...) || die "go list failed"
   [ -n "$pkgs" ] || { say "no packages with tests in $P"; return 0; }
   mkdir -p "$out"
   for pkg in $pkgs; do
     n=$((n + 1)); bin=$out/$(echo "$pkg" | tr '/.' '__')
-    if ! (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$root GOOS=linux GOARCH=arm GOARM=6 \
+    if ! (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$root GOOS=linux GOARCH=arm GOARM=6 GOFLAGS=$mpf \
           tinygo test -c -scheduler=tasks -gc=precise -stack-size=64KB -o "$bin" "$pkg"); then
       echo "FAIL    $pkg (build)"; fails=$((fails + 1)); continue
     fi
@@ -667,8 +705,9 @@ package() {
 host() {
   load
   if [ "$BACKEND" = native ]; then   # native: a plain TinyGo build for the PC (no gosym runtime involved)
-    local go tg; go=$(nixpath go); tg=$(nixpath tinygo); mkdir -p "$B/host"
-    (cd "$P" && PATH=$tg/bin:$go/bin:$PATH tinygo build -opt=2 -o "$B/host/$NAME" .)
+    local go tg mpf; go=$(nixpath go); tg=$(nixpath tinygo); mkdir -p "$B/host"
+    mpf=$(modpatch_goflags "$go") || exit 1
+    (cd "$P" && PATH=$tg/bin:$go/bin:$PATH GOFLAGS=$mpf tinygo build -opt=2 -o "$B/host/$NAME" .)
     "$B/host/$NAME" "${EXTRA[@]}"; return
   fi
   go_to_wasm; wasm_to_c; runtime_files

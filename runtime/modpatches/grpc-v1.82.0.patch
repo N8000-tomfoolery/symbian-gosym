@@ -1,0 +1,168 @@
+gosym: google.golang.org/grpc v1.82.0 for TinyGo (gosym's native backend). See README.md in this directory.
+- internal/tcp_keepalive_*: TinyGo's net.Dialer has no Control; use the plain dialer.
+- internal/transport/readyreader: no net.UnixConn/net.IPConn and no raw-socket reads in TinyGo's net.
+- internal/resolver/dns: TinyGo's net has no net.SRV, LookupSRV, LookupTXT or net.DNSError; A records only
+  (SRV and TXT lookups report "not found"); a DNS server in the target ("dns://SERVER/host") is not supported.
+- server.go: no runtime/pprof goroutine labels.
+
+diff -ruN a/internal/resolver/dns/dns_resolver.go b/internal/resolver/dns/dns_resolver.go
+--- a/internal/resolver/dns/dns_resolver.go
++++ b/internal/resolver/dns/dns_resolver.go
+@@ -91,20 +91,10 @@
+ 
+ var newNetResolver = func(authority string) (internal.NetResolver, error) {
+ 	if authority == "" {
+-		return net.DefaultResolver, nil
++		return hostOnlyResolver{}, nil
+ 	}
+ 
+-	host, port, err := parseTarget(authority, defaultDNSSvrPort)
+-	if err != nil {
+-		return nil, err
+-	}
+-
+-	authorityWithPort := net.JoinHostPort(host, port)
+-
+-	return &net.Resolver{
+-		PreferGo: true,
+-		Dial:     internal.AddressDialer(authorityWithPort),
+-	}, nil
++	return nil, fmt.Errorf("dns: custom DNS authority %q not supported on TinyGo", authority)
+ }
+ 
+ // NewBuilder creates a dnsBuilder which is used to factory DNS resolvers.
+@@ -276,7 +266,7 @@
+ }
+ 
+ func handleDNSError(err error, lookupType string) error {
+-	dnsErr, ok := err.(*net.DNSError)
++	dnsErr, ok := err.(*netDNSError)
+ 	if ok && !dnsErr.IsTimeout && !dnsErr.IsTemporary {
+ 		// Timeouts and temporary errors should be communicated to gRPC to
+ 		// attempt another DNS query (with backoff).  Other errors should be
+@@ -470,3 +460,29 @@
+ 	}
+ 	return sc
+ }
++
++// hostOnlyResolver: TinyGo's net resolves A records only.
++type hostOnlyResolver struct{}
++
++func (hostOnlyResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
++	return net.DefaultResolver.LookupHost(ctx, host)
++}
++
++func (hostOnlyResolver) LookupSRV(_ context.Context, _, _, name string) (string, []*internal.SRV, error) {
++	return "", nil, &netDNSError{Err: "SRV not supported", Name: name, IsNotFound: true}
++}
++
++func (hostOnlyResolver) LookupTXT(_ context.Context, name string) ([]string, error) {
++	return nil, &netDNSError{Err: "TXT not supported", Name: name, IsNotFound: true}
++}
++
++// netDNSError mirrors net.DNSError (TinyGo's net has none).
++type netDNSError struct {
++	Err         string
++	Name        string
++	IsNotFound  bool
++	IsTimeout   bool
++	IsTemporary bool
++}
++
++func (e *netDNSError) Error() string { return "lookup " + e.Name + ": " + e.Err }
+diff -ruN a/internal/resolver/dns/internal/internal.go b/internal/resolver/dns/internal/internal.go
+--- a/internal/resolver/dns/internal/internal.go
++++ b/internal/resolver/dns/internal/internal.go
+@@ -31,7 +31,7 @@
+ // overridden from tests.
+ type NetResolver interface {
+ 	LookupHost(ctx context.Context, host string) (addrs []string, err error)
+-	LookupSRV(ctx context.Context, service, proto, name string) (cname string, addrs []*net.SRV, err error)
++	LookupSRV(ctx context.Context, service, proto, name string) (cname string, addrs []*SRV, err error)
+ 	LookupTXT(ctx context.Context, name string) (txts []string, err error)
+ }
+ 
+@@ -75,3 +75,11 @@
+ 	// returns a dial function.
+ 	AddressDialer func(address string) func(context.Context, string, string) (net.Conn, error)
+ )
++
++// SRV mirrors net.SRV (TinyGo's net has none).
++type SRV struct {
++	Target   string
++	Port     uint16
++	Priority uint16
++	Weight   uint16
++}
+diff -ruN a/internal/tcp_keepalive_others.go b/internal/tcp_keepalive_others.go
+--- a/internal/tcp_keepalive_others.go
++++ b/internal/tcp_keepalive_others.go
+@@ -1,4 +1,4 @@
+-//go:build !unix && !windows
++//go:build (!unix && !windows) || tinygo
+ 
+ /*
+  * Copyright 2023 gRPC authors.
+diff -ruN a/internal/tcp_keepalive_unix.go b/internal/tcp_keepalive_unix.go
+--- a/internal/tcp_keepalive_unix.go
++++ b/internal/tcp_keepalive_unix.go
+@@ -1,4 +1,4 @@
+-//go:build unix
++//go:build unix && !tinygo
+ 
+ /*
+  * Copyright 2023 gRPC authors.
+diff -ruN a/internal/transport/readyreader/raw_conn_linux.go b/internal/transport/readyreader/raw_conn_linux.go
+--- a/internal/transport/readyreader/raw_conn_linux.go
++++ b/internal/transport/readyreader/raw_conn_linux.go
+@@ -16,6 +16,8 @@
+  *
+  */
+ 
++//go:build !tinygo
++
+ package readyreader
+ 
+ import "syscall"
+diff -ruN a/internal/transport/readyreader/raw_conn_nonlinux.go b/internal/transport/readyreader/raw_conn_nonlinux.go
+--- a/internal/transport/readyreader/raw_conn_nonlinux.go
++++ b/internal/transport/readyreader/raw_conn_nonlinux.go
+@@ -1,4 +1,4 @@
+-//go:build !linux
++//go:build !linux || tinygo
+ 
+ /*
+  *
+diff -ruN a/internal/transport/readyreader/ready_reader.go b/internal/transport/readyreader/ready_reader.go
+--- a/internal/transport/readyreader/ready_reader.go
++++ b/internal/transport/readyreader/ready_reader.go
+@@ -78,7 +78,7 @@
+ 	// attempts to read directly from the raw syscall.RawConn, it would read
+ 	// encrypted data.
+ 	switch r.(type) {
+-	case *net.TCPConn, *net.UDPConn, *net.UnixConn, *net.IPConn:
++	case *net.TCPConn, *net.UDPConn:
+ 	default:
+ 		return nil
+ 	}
+diff -ruN a/server.go b/server.go
+--- a/server.go
++++ b/server.go
+@@ -28,7 +28,6 @@
+ 	"net/http"
+ 	"reflect"
+ 	"runtime"
+-	"runtime/pprof"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -1803,8 +1802,7 @@
+ 	if envconfig.LabelServerGoroutines&envconfig.GoroutineLabelServerMethod != 0 {
+ 		// This method always runs in its own goroutine, so we can set a
+ 		// goroutine label without needing to restore a previous context.
+-		ctx = pprof.WithLabels(ctx, pprof.Labels("grpc.method", stream.Method()))
+-		pprof.SetGoroutineLabels(ctx)
++		// gosym (TinyGo): no runtime/pprof goroutine labels
+ 	}
+ 	var ti *traceInfo
+ 	if EnableTracing {

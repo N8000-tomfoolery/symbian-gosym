@@ -59,7 +59,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`).
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -140,9 +140,11 @@ d607dec"`). gosym sets them at link time (native backend, programs that import `
 | `crypto/tls`, HTTPS | native: yes, Go's own TLS 1.3 and 1.2 (section "TLS"). Roots: `C:\etc\ssl\certs\ca-certificates.crt` |
 | HTTP/2, connection reuse | native with `nethttp = "go"` (section "HTTP/2") |
 | HTTP/3 (QUIC) | native with `nethttp = "go"` and quic-go (section "UDP and HTTP/3") |
+| gRPC (grpc-go v1.82.0) | native: client in plaintext or over the phone's TLS stack, with gosym's module patches (section "gRPC") |
 | Console control | A form feed (`\f`) in the output clears the console (`CConsoleBase::ClearScreen`). No key input (`os.Stdin` is end of file) |
 | Directory listing (`os.ReadDir`, `File.ReadDir`) | native: yes (`opendir`/`readdir` of Open C behind `getdents64`). wasm: no |
 | `os.Stdin` | End of file |
+| `os.Getenv`, `os.Environ` | Empty at start (Symbian processes have no environment; `runtime/native.c`). `os.Setenv` then `Getenv` work inside the program, but libraries that read a variable in their package init (gRPC's `GRPC_GO_*`) have already read it empty |
 
 ## Symbian packages (pure Go)
 
@@ -223,7 +225,8 @@ TinyGo's `net` package does not use system calls: it sends every socket operatio
   does this; with one shared operation the socket server panicked the program with `ESock_client 3`).
 - Asynchronous: Go starts a request and polls it (`gs_net_poll`, at most 10 ms per poll) and yields to other
   goroutines in between, so a slow socket or the access point query does not stop the program. Read and write
-  deadlines cancel the request.
+  deadlines cancel the request. Closing a socket also ends a read or write that another goroutine waits for on it
+  (it returns an error; before 2026-12-15 that goroutine slept for ever, and gRPC's `ClientConn.Close` hung).
 - After a network change the connection can go down under the program; sockets and DNS then fail with -18
   (KErrNotReady). gosym then closes it and starts a new one on the same access point (no query) and tries once more
   (gohttp issue #2; test: `TestReconnectAfterConnectionStopped` in `go/symbian/net_test.go`, which stops the
@@ -329,6 +332,47 @@ With that, [quic-go](https://github.com/quic-go/quic-go) builds and runs: `examp
 cloudflare-quic.com; later requests on the same QUIC connection in about 120 ms). Give quic-go a plain
 `net.PacketConn` (without `SyscallConn`, see the example): `UDPConn.SyscallConn` returns an error, which quic-go's
 optimized path treats as fatal. QUIC's TLS runs in the program (Go's `crypto/tls`), not in the phone's TLS stack.
+
+## gRPC (native backend)
+
+[grpc-go](https://github.com/grpc/grpc-go) v1.82.0 builds and runs as a client: `examples/gogrpc` (health checks to a
+server on the PC, plaintext and TLS). grpc-go has its own HTTP/2 transport on `net`; it does not use `net/http` or
+the phone's HTTP framework (section "System HTTP").
+
+- **Module patches** (`runtime/modpatches`, its README): grpc-go and protobuf-go use parts of Go that TinyGo does not
+  have. gosym patches them by itself when a native build uses the listed versions (grpc v1.82.0, protobuf
+  v1.36.11): a patched copy in `~/.cache/gosym/mods` and a go.mod copy with `replace` lines
+  (`GOFLAGS=-modfile`). The project's `go.mod` stays plain. Use these versions: grpc v1.85 and later need Go 1.26
+  (TinyGo 0.41 is on Go 1.25).
+  - grpc: TinyGo's `net` has no `Dialer.Control`, `UnixConn`, `IPConn`, `SRV`, `LookupSRV`, `LookupTXT` or
+    `DNSError`, and TinyGo has no `runtime/pprof` labels. gRPC's DNS resolver then does A records only (no service
+    config from TXT records, no grpclb SRV records, no DNS server in the target).
+  - protobuf: TinyGo's `reflect` has no `NewAt`: protobuf's first message panics with `unimplemented: reflect.New()`
+    (on the phone the panic text was lost: the program hung after the channel became READY). No
+    `Type.MethodByName` either; its use is only for code from protoc-gen-go before 1.4 (2020).
+- **`llc`**: TinyGo names some basic blocks after whole interface method sets; reflect-heavy code (protobuf) makes
+  names of several KB. gosym runs `llc` with `-non-global-value-max-name-size=65536` (the default limit is 1024).
+- **TLS through the phone's TLS stack**: `examples/gogrpc/systls.go`, a dialer with `symbian.DialTLS` (ALPN `h2`) and
+  transport credentials that hand that connection to gRPC with the security level `PrivacyAndIntegrity`. With
+  symbian-gotls: TLS 1.3 with ALPN `h2`. With the ROM's `ssl.dll`: TLS 1.0 only, no ALPN, roots of the phone's
+  certificate store (a private CA fails with -7548, unknown CA). Go's own TLS in the program (`credentials.NewTLS`)
+  is the other option (not tested).
+- **Close**: `ClientConn.Close` waits for the transport's reader goroutine. On a plain TCP connection it hung for
+  ever: closing a socket did not wake a goroutine that waited in a read on it (fixed in `netdev.Close`, section
+  "Networking"). Found with `gosym debug` and `info goroutines` (reader in `sys.WaitEvent` under `netdev.Recv`,
+  `Close` in `<-t.readerDone`, the socket table empty).
+- **Environment variables** (`GRPC_GO_LOG_SEVERITY_LEVEL`, `GRPC_ENFORCE_ALPN_ENABLED`, ...): no effect. A gosym
+  program starts with an empty environment, and grpc-go reads its variables in package init, before `main` can call
+  `os.Setenv`. Configure gRPC in code instead (`grpclog.SetLoggerV2`, dial and server options).
+- **Size**: 1.4 MB EXE for the health client (about 2.4 MB of ARM code before compression).
+- `gosym test --arm` of a program with gRPC: LLVM 20 fails on grpc-go's float code for GOARM=6 ("Cannot select ...
+  setcc"); phone builds (GOARM=5, soft float) are not affected. A GOARM=5 test binary under qemu-arm works with
+  `__sync_*` stand-ins (as in `runtime/native.c`).
+- Verified in qembian (5800 RM-356, 2026-12-15, `examples/gogrpc`): plaintext: 3 health checks, 329/13/122 ms, then
+  `Close` in 144 ms; TLS through symbian-gotls: TLS 1.3 TLS_CHACHA20_POLY1305_SHA256 with ALPN `h2` (server log),
+  checks 1.37 s (with gotlsd's start)/17/11 ms. In-process
+  client and server under qemu-arm (GOARM=5): 40 ms, 1 ms, 0.5 ms. Not tested: streaming RPCs, own `.proto`
+  services, a gRPC server on the phone, the real 5800.
 
 ## Memory (native backend)
 
@@ -741,6 +785,7 @@ phone is in the Offline profile):
 | `runtime/symrt.cpp` | Native backend: generic services for the Go packages: asynchronous requests, Publish & Subscribe, IPC server (helper thread) and client, process start |
 | `go/symbian/internal/sys/` | The one cgo package over `symrt.cpp` (and its weak stand-ins); `property`, `ipc`, `metrics` are pure Go on it |
 | `runtime/tls-cache.go` | Native backend: replaces `crypto/tls/cache.go` in the private TinyGo root (Go's real `crypto/tls`) |
+| `runtime/modpatches/` | Native backend: patches to third-party Go modules for TinyGo (grpc-go, protobuf-go), applied at build time |
 | `runtime/tinygo-patches.sh` | Native backend: the changes to TinyGo in the private root: Go's real `crypto/tls`, the list of all goroutines (`internal/task.allTasks`) |
 | `gdb/gosym.py` | gdb extension: `info goroutines`, `goroutine N bt`, `go-global`, Go value printers (loaded by `gosym debug`) |
 | `runtime/alloca.h` | Open C has no `alloca.h` |
