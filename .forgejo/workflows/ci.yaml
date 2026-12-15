@@ -43,6 +43,9 @@ jobs:
       - name: Unit (go vet, go test)
         run: cd src && tests/run.sh unit
 
+      - name: Tests on 32-bit ARM (TinyGo under qemu-arm)
+        run: cd src && tests/run.sh arm
+
       - name: Compile every project (TinyGo with gosym's patches, wasm2c)
         run: cd src && tests/run.sh compile
 

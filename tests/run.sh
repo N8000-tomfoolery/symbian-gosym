@@ -6,6 +6,7 @@
 #
 #   lint      bash -n and shellcheck (errors only) of the scripts; gofmt of all Go files
 #   unit      go vet and go test of the Go packages (desktop build: the stand-ins); go vet of every project
+#   arm       the packages' tests again as TinyGo binaries for 32-bit ARM under qemu-arm (gosym test --arm)
 #   compile   gosym compile of every project: TinyGo with gosym's patches to an ARM object (native), or wasm2c
 #   host      the wasm backend end to end on the PC: examples/gowasm through wasm2c and gcc, run
 #   gcstack   the GC regression test for patch 6 under qemu-arm (tests/gcstack)
@@ -46,6 +47,10 @@ unit() {
   return $bad
 }
 
+arm() {
+  ./gosym test go/symbian --arm
+}
+
 compile() {
   local d bad=0
   for d in $PROJECTS; do
@@ -72,11 +77,11 @@ gcstack() {
   timeout 900 "$qemu/bin/qemu-arm" "$out/gcstack"
 }
 
-SUITES=("$@"); [ ${#SUITES[@]} -gt 0 ] || SUITES=(lint unit compile host gcstack)
+SUITES=("$@"); [ ${#SUITES[@]} -gt 0 ] || SUITES=(lint unit arm compile host gcstack)
 echo "gosym tests: $("$GO" version | cut -d' ' -f3), $(nix eval --raw nixpkgs#tinygo.version 2>/dev/null | sed 's/^/tinygo /')"
 failed=()
 for s in "${SUITES[@]}"; do
-  case $s in lint|unit|compile|host|gcstack) ;; *) echo "unknown suite $s"; exit 2;; esac
+  case $s in lint|unit|arm|compile|host|gcstack) ;; *) echo "unknown suite $s"; exit 2;; esac
   echo "== $s"
   t=$(date +%s)
   if "$s"; then echo "== $s: ok ($(( $(date +%s) - t )) s)"; else echo "== $s: FAILED ($(( $(date +%s) - t )) s)"; failed+=("$s"); fi

@@ -78,6 +78,7 @@ Tools: `tools/gotop` (the running gosym programs on the phone, with their metric
 | `clean [DIR]` | Remove `DIR/build/gosym` and the outputs |
 | `doctor` | Check GCCE, symdev, the Open C SDK tree, qembian and the nixpkgs tools |
 | `compile [DIR] [--compiler C] [-- GO-BUILD-FLAGS]` | The Go part of `build` only (native: TinyGo with gosym's patches to `app.o`; wasm: `app.c`). Needs no SDK or GCCE (section "Tests") |
+| `test [DIR] [--arm] [-- ARGS]` | `go test` (ARGS, default `./...`) on the PC; `--arm`: each package with tests as a TinyGo binary for 32-bit ARM (GOARM=6) with gosym's patches, run under qemu-arm (section "Tests") |
 | `tinygoroot [--nethttp tinygo\|go]` | Print gosym's patched TinyGo root (made if needed), for plain `tinygo build` runs with gosym's patches |
 
 `run` and `install` use the qembian session `$QEMBIAN/build/sydb-gosym` and start it if it does not run.
@@ -335,9 +336,16 @@ runner). Run it before a push.
 |---|---|
 | `lint` | `bash -n` and shellcheck (errors) of the scripts, gofmt of all Go files |
 | `unit` | `go vet` and `go test` of the packages (desktop build with the stand-ins), `go vet` of every project |
+| `arm` | the packages' tests as TinyGo binaries for 32-bit ARM under qemu-arm (`gosym test --arm`) |
 | `compile` | `gosym compile` of every example and tool: TinyGo with gosym's patches to an ARM object, and wasm2c |
 | `host` | the wasm backend end to end on the PC: `examples/gowasm` through wasm2c and gcc, run |
 | `gcstack` | `tests/gcstack`: an HTTP/3 client and server in one process, 32-bit ARM under qemu-arm, 6 QUIC connections; fails when the heap grows more than 512 KB (patch 6). Without patch 6 it grows 1158 KB, with it 1 KB |
+
+Tests of your own projects: `gosym test DIR` and `gosym test DIR --arm`. Both test the Go side: gosym's packages use
+their desktop stand-ins, so Symbian calls return KErrNotSupported (-5). `--arm` adds what differs from Go on the
+PC: TinyGo's runtime and standard library with gosym's patches (GC, goroutines), and 32 bits. The test binaries are
+built without the `gosym_native` tag and with GOARM=6 (the 5800's ARM11; phone builds use ARMv5). What needs the
+phone (properties, IPC, sockets, the UI) stays with `gosym run` (for example `examples/golib`).
 
 A warm run takes about 5 minutes. Not covered (needs the SDK, GCCE or qembian with a 5800 ROM): the Symbian link,
 `package`, and running on the phone (`gosym run` of the examples, by hand).

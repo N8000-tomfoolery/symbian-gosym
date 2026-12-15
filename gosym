@@ -7,6 +7,8 @@
 # Commands (DIR is the Go project with gosym.toml; default: the current directory):
 #   gosym new DIR [--name N] [--uid3 0xE...] [--compiler tinygo|go|tinygo-native]   make a project
 #   gosym build [DIR] [--compiler C] [--debug] [-- GO-BUILD-FLAGS]    -> DIR/build/NAME.exe (+ NAME.debug.elf)
+#   gosym test [DIR] [--arm] [-- ARGS]                                go test on the PC; --arm: TinyGo with gosym's
+#                                                                     patches on 32-bit ARM under qemu-arm (README "Tests")
 #   gosym compile [DIR] [--compiler C] [-- GO-BUILD-FLAGS]            the Go part only (native: app.o, wasm: app.c); needs
 #                                                                     no SDK or GCCE (CI: tests/run.sh)
 #   gosym package [DIR] [--compiler C]                                -> DIR/build/NAME.sisx (self-signed)
@@ -60,12 +62,13 @@ toolchain() {   # symdev and GCCE: SYMDEV_ENV (sourced) or the environment. Sets
 
 # ---- arguments ----
 CMD=${1:-help}; shift || true
-DIR=.; NETHTTP_OPT=tinygo; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
+DIR=.; ARM=0; NETHTTP_OPT=tinygo; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
 if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then DIR=$1; shift; fi
 while [ $# -gt 0 ]; do
   case $1 in
     --compiler) COMPILER_OPT=$2; shift 2;;
     --nethttp) NETHTTP_OPT=$2; shift 2;;
+    --arm) ARM=1; shift;;
     --session) SESSION=$2; shift 2;;
     --wait) WAIT=$2; shift 2;;
     --screenshot) SHOT=$(readlink -f "$2"); shift 2;;
@@ -485,6 +488,37 @@ compile() {
   if [ "$BACKEND" = native ]; then go_to_native; else go_to_wasm; wasm_to_c; fi
   say "compiled $NAME ($COMPILER): the Go part; not linked (gosym build does that with the SDK)"
 }
+# Tests. DIR: a gosym project or any Go module directory (default: the current one). Without --arm: `go test`
+# (ARGS, default ./...) on the PC; gosym's packages use their desktop stand-ins there. With --arm: each package
+# with tests as a TinyGo test binary for 32-bit ARM (GOARM=6, the 5800's ARM11), built with gosym's patched TinyGo
+# root and run under qemu-arm (ARGS go to each binary, for example -test.v -test.run=Name). Both test the Go side
+# only: Symbian calls return KErrNotSupported (-5); what needs the phone stays with `gosym run`.
+test() {
+  P=$(cd "$DIR" && pwd) || die "no directory $DIR"
+  [ -f "$P/go.mod" ] || die "$P has no go.mod"
+  local go; go=$(nixpath go); [ -n "$go" ] || die "cannot get nixpkgs#go"
+  if [ "$ARM" = 0 ]; then
+    [ ${#EXTRA[@]} -gt 0 ] || EXTRA=(./...)
+    (cd "$P" && "$go/bin/go" test "${EXTRA[@]}"); return
+  fi
+  local tg qemu nethttp=tinygo root pkgs pkg bin out=$P/build/gosym/test fails=0 n=0
+  tg=$(nixpath tinygo); qemu=$(nixpath qemu); [ -n "$tg" ] && [ -n "$qemu" ] || die "cannot get nixpkgs#tinygo or #qemu"
+  if [ -f "$P/gosym.toml" ]; then nethttp=$(sed -n -E 's/^[[:space:]]*nethttp[[:space:]]*=[[:space:]]*"?([a-z]+)"?.*/\1/p' "$P/gosym.toml" | head -1); fi
+  root=$(tinygo_root "$tg" "$go" "${nethttp:-tinygo}")
+  pkgs=$(cd "$P" && "$go/bin/go" list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...) || die "go list failed"
+  [ -n "$pkgs" ] || { say "no packages with tests in $P"; return 0; }
+  mkdir -p "$out"
+  for pkg in $pkgs; do
+    n=$((n + 1)); bin=$out/$(echo "$pkg" | tr '/.' '__')
+    if ! (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$root GOOS=linux GOARCH=arm GOARM=6 \
+          tinygo test -c -scheduler=tasks -gc=precise -stack-size=64KB -o "$bin" "$pkg"); then
+      echo "FAIL    $pkg (build)"; fails=$((fails + 1)); continue
+    fi
+    if (cd "$P" && "$qemu/bin/qemu-arm" "$bin" "${EXTRA[@]}"); then echo "ok      $pkg (arm)"; else echo "FAIL    $pkg (arm)"; fails=$((fails + 1)); fi
+  done
+  [ $fails = 0 ] || die "$fails of $n packages failed (arm)"
+  say "$n packages passed (arm)"
+}
 tinygoroot() {
   case $NETHTTP_OPT in tinygo|go) ;; *) die "--nethttp must be tinygo or go";; esac
   local go tg; go=$(nixpath go); tg=$(nixpath tinygo); [ -n "$go" ] && [ -n "$tg" ] || die "cannot get nixpkgs#go or #tinygo"
@@ -661,7 +695,7 @@ doctor() {
 
 case $CMD in
   new) new;; build) build;; package) package;; host) host;; run) run;; install) install;; metrics) metrics;; debug) debug;; dbg) dbg;;
-  clean) clean;; doctor) doctor;; compile) compile;; tinygoroot) tinygoroot;;
-  help|-h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//';;
+  clean) clean;; doctor) doctor;; compile) compile;; tinygoroot) tinygoroot;; test) test;;
+  help|-h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//';;
   *) die "unknown command $CMD (gosym help)";;
 esac
