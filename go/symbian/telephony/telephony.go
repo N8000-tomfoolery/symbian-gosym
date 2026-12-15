@@ -262,7 +262,7 @@ func (t *Telephony) NotifyBatteryInfo(deadline time.Time) (BatteryInfo, error) {
 
 // SignalStrength is CTelephony::TSignalStrengthV1.
 type SignalStrength struct {
-	Strength int // dBm (CTelephony: "the value of signal strength"; 0 when unknown)
+	Strength int // as ETel gives it: the dBm value without its sign (64 = -64 dBm on the S24 app at 5 bars); 0 unknown
 	Bars     int // the number of bars the phone shows
 }
 

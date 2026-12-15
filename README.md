@@ -698,8 +698,12 @@ phone is in the Offline profile):
 - Change notifications: `sydb battery 20 charger charging` and back gave `NotifyBatteryInfo` (28 %, 85 %) and the
   power watcher (charger, then level) within a second.
 - In flight mode CTelephony refuses `SignalStrength`, `NetworkName`, `OperatorName` and `NetworkInfo` with
-  KErrAccessDenied (-21). These, and their notifications, are not verified yet (they need a phone on a network: the
-  S24 app or the real 5800).
+  KErrAccessDenied (-21).
+- On the 5800 in the S24 app (2026-12-16, online, registered on the lab's 2G network through vmodem): signal `64`,
+  5 bars (the dBm value without its sign), indicators network on, flight mode off, registration home network, network
+  name "Lab", operator "qembian"; `NetworkInfo` without ReadDeviceData: KErrPermissionDenied (-46, PlatSec log
+  "missing the capabilities: ReadDeviceData"). All reads together took 452 ms. The signal and network notifications
+  are not verified yet (nothing changed during the run).
 - qembian's battery model: CTelephony's battery status reads "power fault" while the charge level follows `sydb
   battery`; the indicator's charger bit stays off while HWRM reports the charger. [inferred: the fake modem's EM and
   the host bridge's power service are separate sources.]
