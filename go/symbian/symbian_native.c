@@ -21,6 +21,14 @@ __attribute__((weak)) int gs_net_start(int iap) { (void)iap; return -5; }
 __attribute__((weak)) int gs_net_iap(void) { return 0; }
 __attribute__((weak)) int gs_net_stop(void) { return -5; }
 __attribute__((weak)) void gs_net_reset(void) {}
+__attribute__((weak)) int gs_net_start_on(int n, int iap) { (void)n; (void)iap; return -5; }
+__attribute__((weak)) int gs_net_iap_on(int n) { (void)n; return 0; }
+__attribute__((weak)) void gs_net_reset_on(int n) { (void)n; }
+__attribute__((weak)) int gs_net_stop_on(int n) { (void)n; return -5; }
+__attribute__((weak)) int gs_dns_start_on(int n, const char *s, int l) { (void)n; (void)s; (void)l; return -5; }
+__attribute__((weak)) unsigned int gs_dns_addr_on(int n) { (void)n; return 0; }
+__attribute__((weak)) int gs_sock_open_on(int n, int stream) { (void)n; (void)stream; return -5; }
+__attribute__((weak)) unsigned int gs_net_local_ip_on(int n) { (void)n; return 0; }
 __attribute__((weak)) int gs_net_default_iap(void) { return 0; }
 __attribute__((weak)) int gs_dns_start(const char *n, int l) { (void)n; (void)l; return -5; }
 __attribute__((weak)) unsigned int gs_dns_addr(void) { return 0; }

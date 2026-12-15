@@ -18,7 +18,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,53 +46,29 @@ var ErrNoALPN = errors.New("symbian: the TLS stack has no ALPN")
 // serverName for SNI and the certificate's host name check. alpn: protocols to offer (for example "h2",
 // "http/1.1"); a stack without ALPN ignores them. Matches http.Transport.DialTLSContext with a closure.
 func DialTLS(ctx context.Context, addr, serverName string, alpn []string) (*TLSConn, error) {
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return nil, err
-	}
-	if serverName == "" {
-		serverName = host
-	}
-	nd := netdev{}
-	ip, err := nd.GetHostByName(host)
-	if err != nil {
-		return nil, err
-	}
-	fd, err := nd.Socket(2, 1, 6) // AF_INET, SOCK_STREAM, TCP
-	if err != nil {
-		return nil, err
-	}
-	deadline, _ := ctx.Deadline()
-	ap := netip.AddrPortFrom(ip, uint16(port))
-	ip32, _ := ip4(ip)
-	r := int(C.gs_sock_connect(C.int(fd), C.uint(ip32), C.int(port)))
-	if _, err := runCtx(ctx, "connect "+ap.String(), fd, r, deadline); err != nil {
-		nd.Close(fd)
-		return nil, err
-	}
+	return Default().DialTLS(ctx, addr, serverName, alpn)
+}
+
+// startTLS does the TLS handshake on a connected socket (ssl.dll through CSecureSocket) and reads the ALPN result.
+func startTLS(ctx context.Context, c *TLSConn, serverName string, alpn []string, deadline time.Time) error {
 	list := strings.Join(alpn, ",")
 	var lp *C.char
 	if len(list) > 0 {
 		lp = (*C.char)(unsafe.Pointer(unsafe.StringData(list)))
 	}
-	r = int(C.gs_sock_tls_start(C.int(fd), (*C.char)(unsafe.Pointer(unsafe.StringData(serverName))),
+	r := int(C.gs_sock_tls_start(C.int(c.fd), (*C.char)(unsafe.Pointer(unsafe.StringData(serverName))),
 		C.int(len(serverName)), lp, C.int(len(list))))
-	if _, err := runCtx(ctx, "TLS handshake with "+serverName, fd, r, deadline); err != nil {
-		nd.Close(fd)
-		return nil, err
+	if _, err := runCtx(ctx, "TLS handshake with "+serverName, c.fd, r, deadline); err != nil {
+		return err
 	}
-	c := &TLSConn{fd: fd, remote: ap, host: serverName}
+	c.host = serverName
 	var buf [32]byte
-	n := int(C.gs_sock_tls_alpn(C.int(fd), (*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf))))
+	n := int(C.gs_sock_tls_alpn(C.int(c.fd), (*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf))))
 	c.alpnOK = n >= 0
 	if n > 0 {
 		c.alpn = string(buf[:n])
 	}
-	return c, nil
+	return nil
 }
 
 // runCtx is run with cancellation by ctx as well as by the deadline.

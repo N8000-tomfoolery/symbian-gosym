@@ -62,22 +62,35 @@ struct TSock {
   TBuf8<256> iHost;
 };
 
+// Networks: one connection (RConnection) with its own DNS resolver each. Network 0 is the default connection of the
+// program (gs_net_start: gosym.toml "iap" or the access point query); networks 1.. are one per access point that the
+// program asks for (Go: symbian.Network), so that, for example, gohttpd sends each app's requests over the app's own
+// access point. Handles: network n's connection start polls as -1-2n, its DNS lookup as -2-2n (GS_H_CONN, GS_H_DNS
+// for network 0).
+const TInt KMaxNets = 4;
+struct TNet {
+  RConnection iConn;
+  TBool iUp;
+  TInt iIap;
+  TCommDbConnPref iPref;
+  TOp iConnOp;
+  RHostResolver iDns;
+  TBool iDnsOpen;
+  TOp iDnsOp;
+  TNameEntry iDnsEntry;
+  TBuf<256> iDnsName;
+};
 static RSocketServ gSs;
-static RConnection gConn;
-static TBool gSsOpen = EFalse, gConnUp = EFalse;
-static TInt gIap = 0;
-static TCommDbConnPref gPref;
-static TOp gConnOp;
-static RHostResolver gDns;
-static TBool gDnsOpen = EFalse;
-static TOp gDnsOp;
-static TNameEntry gDnsEntry;
-static TBuf<256> gDnsName;
+static TBool gSsOpen = EFalse;
+static TNet gNets[KMaxNets];
 static TSock* gSocks[KMaxSocks];
 
+static TInt NetOfHandle(TInt h) { return (h < 0 && h >= -2 * KMaxNets) ? (-h - 1) / 2 : -1; }
+static TBool ValidNet(TInt n) { return n >= 0 && n < KMaxNets; }
+
 static TOp* OpFor(TInt h) {
-  if (h == GS_H_CONN) return &gConnOp;
-  if (h == GS_H_DNS) return &gDnsOp;
+  TInt n = NetOfHandle(h);
+  if (n >= 0) return ((-h) & 1) ? &gNets[n].iConnOp : &gNets[n].iDnsOp;
   if (h >= 0 && h < KMaxSocks && gSocks[h]) return &gSocks[h]->iOp;
   TInt s = h & ~GS_TX;
   if ((h & GS_TX) && s >= 0 && s < KMaxSocks && gSocks[s]) return &gSocks[s]->iTx;
@@ -94,7 +107,8 @@ static TBool TakeOne(TOp& aOp) {
   return EFalse;
 }
 extern "C" int gs_net_take_signal(void) {
-  if (TakeOne(gConnOp) || TakeOne(gDnsOp)) return 1;
+  for (TInt n = 0; n < KMaxNets; n++)
+    if (TakeOne(gNets[n].iConnOp) || TakeOne(gNets[n].iDnsOp)) return 1;
   for (TInt i = 0; i < KMaxSocks; i++)
     if (gSocks[i] && (TakeOne(gSocks[i]->iOp) || TakeOne(gSocks[i]->iTx))) return 1;
   return 0;
@@ -134,21 +148,23 @@ static TInt Finish(TInt aH, TOp& aOp) {
   TInt err = aOp.iStatus.Int();
   aOp.iPending = EFalse;
   switch (aOp.iKind) {
-    case EOpConnStart:
+    case EOpConnStart: {
+      TNet& t = gNets[NetOfHandle(aH)];
       if (err == KErrNone) {
         TUint32 iap = 0;
-        gConn.GetIntSetting(_L("IAP\\Id"), iap);
-        gIap = (TInt)iap; gConnUp = ETrue;
-        RDebug::Printf("gosym net: connection up, IAP %d", gIap);
-        return gIap;
+        t.iConn.GetIntSetting(_L("IAP\\Id"), iap);
+        t.iIap = (TInt)iap; t.iUp = ETrue;
+        RDebug::Printf("gosym net: network %d up, IAP %d", NetOfHandle(aH), t.iIap);
+        return t.iIap;
       }
-      RDebug::Printf("gosym net: connection start failed %d", err);
-      gConn.Close();
+      RDebug::Printf("gosym net: network %d start failed %d", NetOfHandle(aH), err);
+      t.iConn.Close();
       return err;
+    }
     case EOpDns:
       if (err != KErrNone) return err;
       {
-        TInetAddr a(gDnsEntry().iAddr);
+        TInetAddr a(gNets[NetOfHandle(aH)].iDnsEntry().iAddr);
         if (a.Family() == KAfInet6 && a.IsV4Mapped()) a.ConvertToV4();
         return a.Family() == KAfInet ? KErrNone : KErrNotSupported;
       }
@@ -185,8 +201,9 @@ int gs_net_poll(int h, int ms) {
 void gs_net_cancel(int h) {
   TOp* op = OpFor(h);
   if (!op || !op->iPending) return;
-  if (h == GS_H_CONN) gConn.Close();                // cancels Start
-  else if (h == GS_H_DNS) gDns.Cancel();
+  TInt n = NetOfHandle(h);
+  if (n >= 0 && ((-h) & 1)) gNets[n].iConn.Close();   // cancels Start
+  else if (n >= 0) gNets[n].iDns.Cancel();
   else {
     RSocket& so = gSocks[h & ~GS_TX]->iSock;
     switch (op->iKind) {                            // only this direction: the other one may still run
@@ -202,73 +219,90 @@ void gs_net_cancel(int h) {
   op->iPending = EFalse; op->iResult = KErrCancel;
 }
 
-// Start the connection. aIap > 0: that access point, no query. Otherwise the access point query.
-// Returns the IAP when it is already up, else GS_PENDING (poll GS_H_CONN).
-int gs_net_start(int aIap) {
-  if (gConnUp) return gIap;
-  if (gConnOp.iPending) return GS_PENDING;
+// Start network n. aIap > 0: that access point, no query. Otherwise the access point query.
+// Returns the IAP when it is already up, else GS_PENDING (poll -1-2n).
+int gs_net_start_on(int n, int aIap) {
+  if (!ValidNet(n)) return KErrArgument;
+  TNet& t = gNets[n];
+  if (t.iUp) return t.iIap;
+  if (t.iConnOp.iPending) return GS_PENDING;
   if (!gSsOpen) {
     TInt err = gSs.Connect();
     if (err != KErrNone) return err;
     gSsOpen = ETrue;
   }
-  TInt err = gConn.Open(gSs);
+  TInt err = t.iConn.Open(gSs);
   if (err != KErrNone) return err;
-  gPref = TCommDbConnPref();
-  if (aIap > 0) { gPref.SetIapId(aIap); gPref.SetDialogPreference(ECommDbDialogPrefDoNotPrompt); }
-  else gPref.SetDialogPreference(ECommDbDialogPrefPrompt);
-  RDebug::Printf("gosym net: starting connection, IAP %d (0 = ask)", aIap);
-  Begin(gConnOp, EOpConnStart);
-  gConn.Start(gPref, gConnOp.iStatus);
+  t.iPref = TCommDbConnPref();
+  if (aIap > 0) { t.iPref.SetIapId(aIap); t.iPref.SetDialogPreference(ECommDbDialogPrefDoNotPrompt); }
+  else t.iPref.SetDialogPreference(ECommDbDialogPrefPrompt);
+  RDebug::Printf("gosym net: starting network %d, IAP %d (0 = ask)", n, aIap);
+  Begin(t.iConnOp, EOpConnStart);
+  t.iConn.Start(t.iPref, t.iConnOp.iStatus);
   return GS_PENDING;
 }
-int gs_net_iap(void) { return gConnUp ? gIap : 0; }
-// The connection went down (KErrNotReady from a socket or DNS after a network change): forget it, so that the next
-// gs_net_start starts a new one. Sockets on the old connection fail from now on; Go closes them.
-void gs_net_reset(void) {
-  if (gConnOp.iPending) return;                      // a start runs: it decides
-  if (gDnsOpen) { gDns.Close(); gDnsOpen = EFalse; }
-  if (gConnUp) { gConn.Close(); gConnUp = EFalse; }
-  RDebug::Printf("gosym net: connection reset (IAP %d): the next use starts a new one", gIap);
+int gs_net_iap_on(int n) { return ValidNet(n) && gNets[n].iUp ? gNets[n].iIap : 0; }
+// Network n went down (KErrNotReady from a socket or DNS after a network change): forget it, so that the next
+// gs_net_start_on starts a new one. Sockets on the old connection fail from now on; Go closes them.
+void gs_net_reset_on(int n) {
+  if (!ValidNet(n)) return;
+  TNet& t = gNets[n];
+  if (t.iConnOp.iPending) return;                    // a start runs: it decides
+  if (t.iDnsOpen) { t.iDns.Close(); t.iDnsOpen = EFalse; }
+  if (t.iUp) { t.iConn.Close(); t.iUp = EFalse; }
+  RDebug::Printf("gosym net: network %d reset (IAP %d): the next use starts a new one", n, t.iIap);
 }
-// For tests (net_test.go): stop the connection, as a network change does. Sockets on it fail afterwards.
-int gs_net_stop(void) { return gConnUp ? gConn.Stop(RConnection::EStopNormal) : KErrNotReady; }
+// For tests (net_test.go): stop network n's interface, as a network change does (every client of it). NetworkControl.
+int gs_net_stop_on(int n) { return ValidNet(n) && gNets[n].iUp ? gNets[n].iConn.Stop(RConnection::EStopNormal) : KErrNotReady; }
 
-// DNS: start, poll GS_H_DNS, then gs_dns_addr() gives the IPv4 address (host byte order).
-int gs_dns_start(const char* aName, int aLen) {
-  if (!gConnUp) return KErrNotReady;
-  if (gDnsOp.iPending) return KErrInUse;            // one lookup at a time (Go serializes; never panic)
-  if (!gDnsOpen) {
-    TInt err = gDns.Open(gSs, KAfInet, KProtocolInetUdp, gConn);
+// DNS on network n: start, poll -2-2n, then gs_dns_addr_on(n) gives the IPv4 address (host byte order).
+int gs_dns_start_on(int n, const char* aName, int aLen) {
+  if (!ValidNet(n) || !gNets[n].iUp) return KErrNotReady;
+  TNet& t = gNets[n];
+  if (t.iDnsOp.iPending) return KErrInUse;          // one lookup at a time per network (Go serializes; never panic)
+  if (!t.iDnsOpen) {
+    TInt err = t.iDns.Open(gSs, KAfInet, KProtocolInetUdp, t.iConn);
     if (err != KErrNone) return err;
-    gDnsOpen = ETrue;
+    t.iDnsOpen = ETrue;
   }
-  gDnsName.Copy(TPtrC8((const TUint8*)aName, Min(aLen, gDnsName.MaxLength())));
-  Begin(gDnsOp, EOpDns);
-  gDns.GetByName(gDnsName, gDnsEntry, gDnsOp.iStatus);
+  t.iDnsName.Copy(TPtrC8((const TUint8*)aName, Min(aLen, t.iDnsName.MaxLength())));
+  Begin(t.iDnsOp, EOpDns);
+  t.iDns.GetByName(t.iDnsName, t.iDnsEntry, t.iDnsOp.iStatus);
   return GS_PENDING;
 }
-unsigned gs_dns_addr(void) {
-  TInetAddr a(gDnsEntry().iAddr);
+unsigned gs_dns_addr_on(int n) {
+  if (!ValidNet(n)) return 0;
+  TInetAddr a(gNets[n].iDnsEntry().iAddr);
   if (a.Family() == KAfInet6 && a.IsV4Mapped()) a.ConvertToV4();
   return a.Address();
 }
 
-// Sockets.
-int gs_sock_open(int aStream) {
-  if (!gConnUp) return KErrNotReady;
+// Sockets on network n.
+int gs_sock_open_on(int n, int aStream) {
+  if (!ValidNet(n) || !gNets[n].iUp) return KErrNotReady;
+  RConnection& conn = gNets[n].iConn;
   TInt h = 0;
   while (h < KMaxSocks && gSocks[h]) h++;
   if (h == KMaxSocks) return KErrOverflow;
   TSock* s = new TSock;
   if (!s) return KErrNoMemory;
-  TInt err = aStream ? s->iSock.Open(gSs, KAfInet, KSockStream, KProtocolInetTcp, gConn)
-                     : s->iSock.Open(gSs, KAfInet, KSockDatagram, KProtocolInetUdp, gConn);
+  TInt err = aStream ? s->iSock.Open(gSs, KAfInet, KSockStream, KProtocolInetTcp, conn)
+                     : s->iSock.Open(gSs, KAfInet, KSockDatagram, KProtocolInetUdp, conn);
   if (err != KErrNone) { delete s; return err; }
   s->iOpen = ETrue; s->iStream = aStream;
   gSocks[h] = s;
   return h;
 }
+
+// Network 0, the program's default connection (the functions before networks).
+int gs_net_start(int aIap) { return gs_net_start_on(0, aIap); }
+int gs_net_iap(void) { return gs_net_iap_on(0); }
+void gs_net_reset(void) { gs_net_reset_on(0); }
+int gs_net_stop(void) { return gs_net_stop_on(0); }
+int gs_dns_start(const char* aName, int aLen) { return gs_dns_start_on(0, aName, aLen); }
+unsigned gs_dns_addr(void) { return gs_dns_addr_on(0); }
+int gs_sock_open(int aStream) { return gs_sock_open_on(0, aStream); }
+
 int gs_sock_connect(int h, unsigned aIp, int aPort) {
   if (h < 0 || h >= KMaxSocks || !gSocks[h]) return KErrBadHandle;
   TSock* s = gSocks[h];
@@ -416,8 +450,9 @@ int gs_sock_tls_alpn(int h, char* aBuf, int aMax) {
   return n;
 }
 // The phone's IPv4 address on the connection (host byte order), 0 when unknown.
-unsigned gs_net_local_ip(void) {
-  if (!gConnUp) return 0;
+unsigned gs_net_local_ip_on(int n) {
+  if (!ValidNet(n) || !gNets[n].iUp) return 0;
+  RConnection& gConn = gNets[n].iConn;
   RSocket u;
   if (u.Open(gSs, KAfInet, KSockDatagram, KProtocolInetUdp, gConn) != KErrNone) return 0;
   TInetAddr peer(INET_ADDR(10, 0, 0, 1), 9);
@@ -427,6 +462,7 @@ unsigned gs_net_local_ip(void) {
   if (me.Family() == KAfInet6 && me.IsV4Mapped()) me.ConvertToV4();
   return st.Int() == KErrNone ? me.Address() : 0;
 }
+unsigned gs_net_local_ip(void) { return gs_net_local_ip_on(0); }
 
 }  // extern "C"
 
