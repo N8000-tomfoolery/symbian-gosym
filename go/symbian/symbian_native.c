@@ -48,3 +48,11 @@ __attribute__((weak)) int gs_sock_tls_alpn(int h, char *b, int m) { (void)h; (vo
 __attribute__((weak)) int gs_sock_sendto(int h, const void *b, int l, unsigned int ip, int p) { (void)h; (void)b; (void)l; (void)ip; (void)p; return -5; }
 __attribute__((weak)) int gs_sock_recvfrom(int h, int m) { (void)h; (void)m; return -5; }
 __attribute__((weak)) int gs_sock_from(int h, unsigned int *ip, int *p) { (void)h; (void)ip; (void)p; return -5; }
+
+/* httpglue.cpp (system HTTP, http = "system") */
+__attribute__((weak)) int gs_http_start(int n, const char *m, int ml, const char *u, int ul, const char *h, int hl, const void *b, int bl) { (void)n; (void)m; (void)ml; (void)u; (void)ul; (void)h; (void)hl; (void)b; (void)bl; return -5; }
+__attribute__((weak)) int gs_http_state(int id) { (void)id; return -5; }
+__attribute__((weak)) int gs_http_head(int id, int *s, void *b, int m) { (void)id; (void)b; (void)m; *s = 0; return -5; }
+__attribute__((weak)) int gs_http_read(int id, void *b, int m) { (void)id; (void)b; (void)m; return -5; }
+__attribute__((weak)) void gs_http_close(int id) { (void)id; }
+__attribute__((weak)) void gs_http_reset(int n) { (void)n; }

@@ -1,0 +1,11 @@
+# gosym project file (../../README.md): test of the system HTTP transport (README "System HTTP"): net/http through the
+# phone's HTTP framework, and through gohttp when it is installed.
+name = "syshttp"
+uid3 = "0xe5800ac0"
+compiler = "tinygo-native"
+capabilities = ["NetworkServices"]
+console = true
+heap_mb = 64
+iap = 1                    # qembian's "Easy WLAN"
+http = "system"
+version = "1.0.0"

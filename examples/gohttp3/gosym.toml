@@ -8,3 +8,4 @@ heap_mb = 64
 iap = 0
 nethttp = "go"
 version = "1.0.0"
+http = "go"                # tests Go's own net/http and TLS in the program, not the phone's HTTP stack

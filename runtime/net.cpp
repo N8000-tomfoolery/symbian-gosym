@@ -471,3 +471,12 @@ unsigned gs_net_local_ip(void) { return gs_net_local_ip_on(0); }
 #define GOSYM_IAP 0
 #endif
 extern "C" int gs_net_default_iap(void) { return GOSYM_IAP; }
+
+// For httpglue.cpp (the system HTTP session of network n runs on its connection): the socket server and network n's
+// RConnection, while the network is up.
+TInt GsNetHandles(TInt aNet, RSocketServ*& aSs, RConnection*& aConn) {
+  if (!ValidNet(aNet) || !gNets[aNet].iUp) return KErrNotReady;
+  aSs = &gSs;
+  aConn = &gNets[aNet].iConn;
+  return KErrNone;
+}

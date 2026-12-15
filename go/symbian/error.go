@@ -49,6 +49,13 @@ func errName(code int) string {
 		return "host unreachable"
 	case -5120:
 		return "no such host"
+	case -7540:
+		return "TLS handshake failure (the phone's TLS stack cannot negotiate with the server: symbian-gotls can)"
+	case -7570:
+		return "TLS protocol version not supported (the phone's TLS stack: symbian-gotls supports TLS 1.2 and 1.3)"
+	}
+	if code <= -7401 && code >= -7699 { // sslerr.h: SSL_ERROR_BASE -7400, alerts from -7500
+		return "TLS error"
 	}
 	return "error"
 }

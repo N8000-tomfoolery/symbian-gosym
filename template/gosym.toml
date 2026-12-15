@@ -7,4 +7,5 @@ console = true             # text console window on the phone
 heap_mb = 64               # maximum heap (the wasm linear memory lives in it)
 iap = 0                    # native networking: access point id, 0 = ask (needs capabilities = ["NetworkServices"])
 nethttp = "tinygo"         # native: tinygo (small) or go (Go's own net/http: HTTP/2, full http.Transport; ~+300 KB)
+http = "system"            # native: net/http's default transport: system (the phone's HTTP stack, gohttp) or go (in the program)
 version = "1.0.0"

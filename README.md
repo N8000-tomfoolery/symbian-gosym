@@ -95,6 +95,7 @@ console = true            # text console window on the phone
 heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap)
 iap = 0                   # native networking: access point id; 0 = the phone asks at the first network use
 nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (Go's own: HTTP/2; section "HTTP/2")
+http = "system"           # native: net/http's default transport: system (the phone's HTTP stack) or go (section "System HTTP")
 gc = "precise"            # native: TinyGo's GC, precise (default) or conservative (section "Memory")
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
@@ -135,6 +136,7 @@ d607dec"`). gosym sets them at link time (native backend, programs that import `
 | Goroutines, channels, maps, GC | Yes (the Go or TinyGo runtime, compiled to ARM) |
 | Files (`os.Open`, `ReadFile`, `WriteFile`, `Stat`, `Remove`, `Mkdir`) | native: yes, through Open C (paths like `E:/dir/file`). wasm: not yet (`function not implemented`) |
 | `net`, `net/http` (TCP, UDP, DNS, listen) | native: yes (section "Networking"; needs NetworkServices). wasm: no |
+| `http.Get`, `http.DefaultClient` | native: through the phone's HTTP stack, so through gohttp when installed (section "System HTTP"); `http = "go"`: Go's own transport |
 | `crypto/tls`, HTTPS | native: yes, Go's own TLS 1.3 and 1.2 (section "TLS"). Roots: `C:\etc\ssl\certs\ca-certificates.crt` |
 | HTTP/2, connection reuse | native with `nethttp = "go"` (section "HTTP/2") |
 | HTTP/3 (QUIC) | native with `nethttp = "go"` and quic-go (section "UDP and HTTP/3") |
@@ -150,7 +152,7 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 
 | Package | What |
 |---|---|
-| `gosym/symbian` | `Log` (debug log), `Ticks`, `OnPhone`; networking: importing it registers the Symbian netdev for `net` (`SetIAP`, `IAP`, `NetUp`) |
+| `gosym/symbian` | `Log` (debug log), `Ticks`, `OnPhone`; networking: importing it registers the Symbian netdev for `net` (`SetIAP`, `IAP`, `NetUp`); `HTTPTransport` (system HTTP, `SystemHTTP`) |
 | `gosym/symbian/property` | Publish & Subscribe: `Define` (own category `Own()` needs no capability), `SetInt`/`GetInt`, `SetBytes`/`GetBytes`, `Watch` + `Wait` for changes |
 | `gosym/symbian/ipc` | Client/server IPC. Server: `Serve(name)`, `Events()` (Opened, Request, Closed), `Message` with `Int`, `Read`, `Write`, `WriteInt`, `MaxLen`, `ClientSID`, `HasCapability`, `Complete` (now or later). Client: `Connect`/`Dial` (starts the server EXE), `Call`/`Start`+`Wait` with `Int`, `In`, `Out` arguments. `Rendezvous` for servers started on demand |
 | `gosym/symbian/metrics` | expvar-like numbers in P&S: `Counter(name)` with `Add`/`Set`, `Start(interval)`, `Publish`. The runtime's numbers (uptime, heap, allocations) are always included |
@@ -247,6 +249,57 @@ certificates). `crypto/x509` and the primitives are the standard ones already. `
   servers, and `http.Get("https://example.com/")` = 200 OK. In-memory test (client + server in one program): TLS 1.3
   handshake 168 ms, TLS 1.2 29 to 39 ms, ChaCha20-Poly1305 16 to 28 MB/s, AES-128-GCM 6.5 MB/s (QEMU, not the phone).
 - Size: a program with `crypto/tls` or `net/http` is about 1 MB.
+
+## System HTTP (native backend, http = "system")
+
+With `http = "system"` in `gosym.toml` (the default) a program that uses `net/http` sends its requests through the
+phone's own HTTP framework (`RHTTPSession`), the HTTP stack of the stock browser: `http.DefaultTransport` is a
+`symbian.HTTPTransport` (`go/symbian/http_native.go`, `runtime/httpglue.cpp`). So `http.Get`, `http.DefaultClient`
+and every `http.Client` without its own `Transport` use it.
+
+- With [symbian-gohttp](../symbian-gohttp) installed the requests go through gohttpd: one connection pool for all
+  apps, HTTP/2, a log line and metrics per request, TLS through the phone's `ssl.dll` (with symbian-gotls: TLS 1.3).
+  Without it they go through the ROM's HTTP/1.1 handler and the ROM's TLS, which cannot reach most HTTPS servers
+  of today (`TLS handshake failure (-7540)`).
+- The program then needs no TLS of its own for HTTPS, and the requests use its access point (the session runs on
+  the program's connection, `symbian.Default()` or `HTTPTransport.Network`).
+- gosym builds such a program with build tag `gosym_syshttp`, `runtime/httpglue.cpp` and the libraries `http.lib`,
+  `inetprotutil.lib`, `bafl.lib`, and with Go's own `net/http` (as `nethttp = "go"`): TinyGo's reduced client ignores
+  `Transport` and `DefaultTransport` and does not follow redirects. A program that does not import `net/http` gets
+  none of this.
+- `http = "go"`: Go's own transport and TLS in the program (Go's roots in `C:\etc\ssl\certs`). gohttpd itself
+  and the examples that test Go's own stack (gonet, gotls, gohttp2, gohttp3) use it. A program can also give one
+  client an `&http.Transport{}`.
+
+Differences from Go's `http.Transport`:
+
+- Request bodies are read completely before the request starts.
+- No connection upgrades (101): the framework cannot hand over the connection (`symbian.ErrHTTPUpgrade`). WebSocket
+  libraries that dial on their own (gorilla/websocket, gobwas/ws) are not affected; coder/websocket needs a client
+  with Go's own transport.
+- The phone's TLS decides which certificates are trusted (no `TLSClientConfig`); an untrusted one fails the request
+  without a dialog.
+- `Response.Proto` is always `HTTP/1.1`.
+- The ROM's filters add to each request: `3gpp-gba` at the end of the User-Agent, `X-Nokia-MusicShop-Version` and
+  `X-Nokia-MusicShop-Bearer`. gohttpd adds its User-Agent token.
+- Close every response body: an open one keeps one of 16 transaction slots.
+- The framework ends every non-2xx transaction with `EFailed`; the transport passes those responses to Go as normal
+  responses (Go's client then follows redirects itself: the framework's redirect filter is removed).
+
+Verified in qembian (2026-12-15, a test program with a PC test server; 5800 ROM `wlan-hostbridge`), on the ROM's stack
+and with gohttp and symbian-gotls installed: GET with response headers, a redirect followed by Go, a 404, a 300 KB body
+streamed and compared byte for byte, a POST with a UTF-8 body and Content-Type, request headers, a context deadline
+(the request ends after 2.0 s; gohttpd logs it as cancelled), and HTTPS: ROM stack `TLS handshake failure (-7540)`,
+through gohttp `200 OK` over HTTP/2 with TLS 1.3 from gotlsd. Not tested on the real 5800.
+
+## WebSocket
+
+The standard library has no WebSocket client; three common libraries build with the native backend and ran in
+qembian (2026-12-15, three text messages to an echo server on the PC over `ws://`): gorilla/websocket v1.5.3 (1.2 MB
+EXE), coder/websocket v1.8.14 (1.4 MB), gobwas/ws v1.4.0 (1.0 MB), each with `nethttp = "go"`. Newer coder/websocket
+(1.8.16) and gobwas/ws (1.6.1) need Go 1.26, which TinyGo 0.41 does not have yet. gorilla and gobwas dial with
+gosym's sockets and Go's TLS; coder/websocket dials through `http.Client`, so with `http = "system"` it needs a client
+with Go's own transport (see "System HTTP").
 
 ## HTTP/2 (native backend, nethttp = "go")
 
@@ -645,6 +698,7 @@ it, `os.ReadDir` lists it.
 | `runtime/native.c` | Native backend: Linux system calls on Open C, libc calls of TinyGo's runtime, GC roots, `gosym_run` |
 | `runtime/native_svc.S` | Native backend: the target of the rewritten `svc #0` (saves registers, calls `gosym_linux_syscall`) |
 | `runtime/net.cpp` | Native backend: networking (RConnection, RSocket, RHostResolver) for the netdev in `go/symbian/net_native.go` |
+| `runtime/httpglue.cpp` | `http = "system"`: `RHTTPSession` per network for `symbian.HTTPTransport` (`go/symbian/http_native.go`); framework callbacks run in the Go thread while Go waits |
 | `runtime/symrt.cpp` | Native backend: generic services for the Go packages: asynchronous requests, Publish & Subscribe, IPC server (helper thread) and client, process start |
 | `go/symbian/internal/sys/` | The one cgo package over `symrt.cpp` (and its weak stand-ins); `property`, `ipc`, `metrics` are pure Go on it |
 | `runtime/tls-cache.go` | Native backend: replaces `crypto/tls/cache.go` in the private TinyGo root (Go's real `crypto/tls`) |

@@ -104,6 +104,10 @@ load() {
   DEBUG=$(cfg debug false); [ -n "$DEBUG_OPT" ] && DEBUG=$DEBUG_OPT
   NETHTTP=$(cfg nethttp tinygo)   # native: tinygo (TinyGo's reduced net/http) or go (Go's own, with HTTP/2)
   case $NETHTTP in tinygo|go) ;; *) die "nethttp must be tinygo or go (got '$NETHTTP')";; esac
+  # native: system (net/http's default transport is the phone's HTTP framework, through gohttp when installed;
+  # README "System HTTP") or go (Go's own transport and TLS in the program)
+  HTTP_MODE=$(cfg http system)
+  case $HTTP_MODE in system|go) ;; *) die "http must be system or go (got '$HTTP_MODE')";; esac
   GC_MODE=$(cfg gc precise)   # native: TinyGo's GC, precise (default) or conservative (README: "Memory")
   case $GC_MODE in conservative|precise) ;; *) die "gc must be conservative or precise (got '$GC_MODE')";; esac
   # Own Symbian C/C++ files of the project (paths relative to it; keep them out of the Go package directory, for
@@ -192,7 +196,7 @@ EOF
   put "$t/gosym-config.h" "$S/inc/gosym-config.h"
 }
 # ---- native backend: TinyGo -> ARM object (no wasm) ----
-TINYGO_NATIVE_FLAGS=(-scheduler=tasks -tags gosym_native)   # + -gc per gosym.toml, -opt/-no-debug per DEBUG
+TINYGO_NATIVE_FLAGS=(-scheduler=tasks)   # + -tags (gosym_native, gosym_syshttp), -gc per gosym.toml, -opt/-no-debug per DEBUG
 # The toolchain into the program (gosym/symbian: GoVersion, TinyGoVersion, LLVMVersion, GosymVersion; see
 # symbian.Toolchain), for programs that import gosym/symbian. Values without spaces: -X takes no quoting here.
 build_info_ldflags() {   # build_info_ldflags TINYGO_STORE_PATH GO_STORE_PATH -> "-ldflags=..." or nothing
@@ -235,12 +239,32 @@ go_to_native() {
   PATH=$tg/bin:$go/bin:$PATH tinygo version | grep -q 'LLVM version 20\.' \
     || die "TinyGo is not on LLVM 20: change llvmPackages_20 in gosym to match 'tinygo version'"
   # armv5-unknown-linux-musleabi: soft float, the Symbian EABI. Own GC and cooperative goroutines (no threads).
-  local tgroot; tgroot=$(tinygo_root "$tg" "$go" "$NETHTTP")
+  # http = "system" and a program that uses net/http: build tag gosym_syshttp (go/symbian/http_native.go sets
+  # http.DefaultTransport), runtime/httpglue.cpp with the HTTP framework's libraries (symdev_project), and Go's own
+  # net/http (nethttp = "go"): TinyGo's reduced client ignores Transport and DefaultTransport (it dials itself) and
+  # has no redirects.
+  SYSHTTP=false
+  if [ "$HTTP_MODE" = system ]; then
+    local deps
+    if deps=$(cd "$P" && GOTOOLCHAIN=local GOOS=linux GOARCH=arm CGO_ENABLED=1 "$go/bin/go" list -deps -tags gosym_native \
+          -f '{{.ImportPath}}' . 2>/dev/null); then
+      grep -qx 'net/http' <<< "$deps" && SYSHTTP=true
+    elif grep -rqs --include='*.go' '"net/http"' "$P"; then
+      SYSHTTP=true   # go list failed: decide by the source
+    fi
+  fi
+  local tags=(-tags gosym_native) nethttp=$NETHTTP
+  if [ "$SYSHTTP" = true ]; then
+    tags=(-tags gosym_native,gosym_syshttp)
+    [ "$NETHTTP" = go ] || say "http = \"system\": building with Go's own net/http (nethttp = \"go\")"
+    nethttp=go
+  fi
+  local tgroot; tgroot=$(tinygo_root "$tg" "$go" "$nethttp")
   # debug = true: keep DWARF (gdb through sydb dbg, section "Debugging" of README.md) and optimise less.
   local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
   local bi; bi=$(build_info_ldflags "$tg" "$go")
   (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 \
-    tinygo build "${TINYGO_NATIVE_FLAGS[@]}" -gc="$GC_MODE" "${dbg[@]}" ${bi:+"$bi"} \
+    tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${tags[@]}" -gc="$GC_MODE" "${dbg[@]}" ${bi:+"$bi"} \
       -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
   # Go's syscall package makes raw Linux system calls ("svc #0"). On Symbian svc is a Symbian kernel call:
   # send each one to native_svc.S -> gosym_linux_syscall() in native.c instead.
@@ -272,6 +296,7 @@ go_to_native() {
   put "$G/runtime/cbsglue.cpp" "$S/src/cbsglue.cpp"
   put "$G/runtime/hwrmglue.cpp" "$S/src/hwrmglue.cpp"; put "$G/runtime/soundglue.cpp" "$S/src/soundglue.cpp"
   put "$G/runtime/undglue.cpp" "$S/src/undglue.cpp"; put "$G/runtime/connmonglue.cpp" "$S/src/connmonglue.cpp"
+  put "$G/runtime/httpglue.cpp" "$S/src/httpglue.cpp"
   local x h
   for x in $XSRC; do
     [ -f "$P/$x" ] || die "sources: no file $P/$x"
@@ -418,6 +443,7 @@ symdev_project() {
   local t=$B/rt sources="e32glue.cpp wasi.c app.c wasm-rt-impl.c wasm-rt-mem-impl.c"
   local libs="euser.lib libc.lib libm.lib libpthread.lib charconv.lib random.lib hal.lib"
   if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp undglue.cpp connmonglue.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib connmon.lib"; fi
+  if [ "$BACKEND" = native ] && [ "${SYSHTTP:-false}" = true ]; then sources="$sources httpglue.cpp"; libs="$libs http.lib inetprotutil.lib bafl.lib"; fi
   local res=""
   if [ "$UI" = true ]; then
     libs="$libs apparc.lib cone.lib eikcore.lib eikcoctl.lib eikctl.lib eikdlg.lib avkon.lib bafl.lib gdi.lib egul.lib aknskins.lib etext.lib ws32.lib"
@@ -593,19 +619,20 @@ phonetest() {
     echo '}'
   } > "$M/gosym_testmain.go"
   "$go/bin/gofmt" -w "$M/gosym_testmain.go"
-  caps='["NetworkServices"]'; nethttp=tinygo; heap=64
+  caps='["NetworkServices"]'; nethttp=tinygo; heap=64; http=system
   if [ -f "$P/gosym.toml" ]; then
     caps=$(sed -n -E 's/^[[:space:]]*capabilities[[:space:]]*=[[:space:]]*(\[[^]]*\]).*/\1/p' "$P/gosym.toml" | head -1); caps=${caps:-[]}
     nethttp=$(sed -n -E 's/^[[:space:]]*nethttp[[:space:]]*=[[:space:]]*"?([a-z]+)"?.*/\1/p' "$P/gosym.toml" | head -1); nethttp=${nethttp:-tinygo}
     heap=$(sed -n -E 's/^[[:space:]]*heap_mb[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$P/gosym.toml" | head -1); heap=${heap:-64}
+    http=$(sed -n -E 's/^[[:space:]]*http[[:space:]]*=[[:space:]]*"?([a-z]+)"?.*/\1/p' "$P/gosym.toml" | head -1); http=${http:-system}
   fi
   if [ -n "$CAPS_OPT" ]; then   # --caps A,B: more capabilities for this test program
     local c list; list=$(echo "$caps" | tr -d '[]"' | tr ',' ' ')
     for c in $(echo "$CAPS_OPT" | tr ',' ' '); do list="$list $c"; done
     caps="[$(for c in $list; do printf '"%s", ' "$c"; done | sed 's/, $//')]"
   fi
-  printf '# Generated by gosym test --phone for %s.\nname = "gosymtest"\nuid3 = "0xe5800a9d"\ncompiler = "tinygo-native"\ncapabilities = %s\nconsole = true\nheap_mb = %s\nnethttp = "%s"\n' \
-    "$pkgpath" "$caps" "$heap" "$nethttp" > "$M/gosym.toml"
+  printf '# Generated by gosym test --phone for %s.\nname = "gosymtest"\nuid3 = "0xe5800a9d"\ncompiler = "tinygo-native"\ncapabilities = %s\nconsole = true\nheap_mb = %s\nnethttp = "%s"\nhttp = "%s"\n' \
+    "$pkgpath" "$caps" "$heap" "$nethttp" "$http" > "$M/gosym.toml"
   # Own C/C++ sources and libraries of the project (gosym.toml sources, libraries): copied next to the test main.
   if [ -f "$P/gosym.toml" ]; then
     local srcs libs x
