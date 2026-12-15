@@ -150,6 +150,12 @@ int gs_cm_next(unsigned* out) {
 
 unsigned gs_cm_dropped(void) { return gDropped; }
 
+// Set an unsigned attribute (synchronous), for example a threshold that switches events on.
+int gs_cm_set_uint(unsigned conn, unsigned sub, unsigned attr, unsigned v) {
+  if (!gOpen) return KErrNotReady;
+  return gMon.SetUintAttribute(conn, sub, attr, v);
+}
+
 // Connection count (asynchronous on the server): a request id; the count comes from gs_cm_take.
 int gs_cm_count(void) {
   if (!gOpen) return KErrNotReady;

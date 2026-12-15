@@ -136,15 +136,23 @@ const (
 	AttrIAPId               = 102 // uint, access point id
 	AttrNetworkIdentifier   = 103 // uint
 	AttrTransmitPower       = 104 // uint, mW
-	AttrConnectionActive    = 200 // bool
-	AttrBearerAvailability  = 201 // bool
-	AttrPacketDataAvailable = 202 // bool
-	AttrIAPName             = 300 // string, access point name in CommsDat
-	AttrAccessPointName     = 301 // string, GPRS APN
-	AttrTelNumber           = 302 // string, CSD number
-	AttrNetworkName         = 303 // string, WLAN SSID
-	AttrStartTime           = 400 // package: TTime
-	AttrClientInfo          = 401 // package: TConnMonClientEnum
+
+	// Thresholds (SetUint): events that the server sends only when switched on.
+	AttrActivityTimeThreshold       = 150 // seconds (minimum 5): ConnectionActivityChange
+	AttrDownlinkDataThreshold       = 151 // bytes (minimum 4096): DownlinkDataThreshold
+	AttrUplinkDataThreshold         = 152 // bytes (minimum 4096): UplinkDataThreshold
+	AttrBearerAvailabilityThreshold = 153 // 1: BearerAvailabilityChange on
+	AttrSignalStrengthThreshold     = 154 // 1: SignalStrengthChange on
+	AttrBearerGroupThreshold        = 155 // 1: BearerGroupChange on
+	AttrConnectionActive            = 200 // bool
+	AttrBearerAvailability          = 201 // bool
+	AttrPacketDataAvailable         = 202 // bool
+	AttrIAPName                     = 300 // string, access point name in CommsDat
+	AttrAccessPointName             = 301 // string, GPRS APN
+	AttrTelNumber                   = 302 // string, CSD number
+	AttrNetworkName                 = 303 // string, WLAN SSID
+	AttrStartTime                   = 400 // package: TTime
+	AttrClientInfo                  = 401 // package: TConnMonClientEnum
 )
 
 // The server's "all connections" id, for network-wide attributes (KBearerIdGPRS, ...).
@@ -270,6 +278,12 @@ func (m *Monitor) String(conn, sub, attr uint32) (string, error) {
 	return string(utf16.Decode(u)), nil
 }
 
+// SetUint sets an unsigned attribute, for example a threshold that switches events on:
+// m.SetUint(connmon.BearerIdAll, 0, connmon.AttrSignalStrengthThreshold, 1).
+func (m *Monitor) SetUint(conn, sub, attr, v uint32) error {
+	return sys.Err("connmon set attribute", sys.CmSetUint(conn, sub, attr, v))
+}
+
 // Package reads a package attribute as raw bytes.
 func (m *Monitor) Package(conn, sub, attr uint32) ([]byte, error) {
 	m.mu.Lock()
@@ -338,11 +352,12 @@ func (m *Monitor) Info(conn uint32) Info {
 	return in
 }
 
-// SymbianTime converts a TTime (microseconds since 0001-01-01) to a time.Time. The value is taken as it is: whether
-// the server gives local time or UTC is not checked.
+// SymbianTime converts a TTime to a time.Time. TTime 0x00dcddb30f2f8000 is 1970-01-01 00:00 (Symbian's own Unix epoch
+// constant; its year 0 base makes it 378 days more than a count from 0001-01-01). The value is taken as it is:
+// whether the server gives local time or UTC is not checked.
 func SymbianTime(us int64) time.Time {
-	const unixAt = 62135596800000000 // microseconds from 0001-01-01 to 1970-01-01
-	return time.UnixMicro(us - unixAt).UTC()
+	const unixEpoch = 0x00dcddb30f2f8000
+	return time.UnixMicro(us - unixEpoch).UTC()
 }
 
 // Close cancels the events and closes the session.

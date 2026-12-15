@@ -598,9 +598,14 @@ attributes come from `CONNMONEXE.EXE` (in the 5800 ROM). The server's policy let
 events; only stopping a connection needs NetworkServices and NetworkControl [Symbian^3 source, inferred the same on
 9.4]. Events are queued in the runtime (64 events; `Dropped` counts the rest). Network-wide attributes take a bearer
 id as the connection (`m.Int(connmon.BearerIdGSM, 0, connmon.AttrNetworkRegistration)`).
-- Verified in qembian 2026-12-15: open, `Connections` (0), the registration attribute.
-- [doubt] Events are not checked yet: the qembian seed never brings its WLAN connection up, so no connection event
-  came. Check on the S24 or a real phone.
+- Verified in qembian 2026-12-15: open, `Connections` (0), the registration attribute. On the S24 app the same day:
+  `Connections` and `Info` of a WLAN and a GPRS connection (access point, APN, bearer, status, data volumes, start
+  time, client UIDs), the registration attribute, `SetUint` of the thresholds.
+- Signal strength and bearer availability events come only after `SetUint(BearerIdGSM, 0, threshold, 1)`; on
+  `BearerIdAll` the server answers -1.
+- [doubt] Events are not seen yet: in qembian the seed never brings its WLAN connection up, and on the S24 no
+  connection started or ended during the runs (a new start on an access point joined a connection that was already
+  open). The delivery path (connmon's active object run by the Go thread's wait) is therefore not proven.
 - `Open`, `Connections` (`GetConnectionInfo`) are synchronous calls: while the server is blocked, they block the whole
   Go thread. Seen once in qembian after a WLAN start that never completed (a new session fixed it).
 

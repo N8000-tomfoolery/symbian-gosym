@@ -80,3 +80,4 @@ func CmGet(kind int, conn, sub, attr uint32) int   { return notSupported }
 func CmTake(buf []byte) (v, n int)                 { return 0, 0 }
 func CmCancel()                                    {}
 func CmClose()                                     {}
+func CmSetUint(conn, sub, attr, v uint32) int      { return notSupported }

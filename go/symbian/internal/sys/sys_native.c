@@ -71,5 +71,6 @@ W int gs_cm_count(void) { return -5; }
 W int gs_cm_info(unsigned x, unsigned *i, unsigned *s) { (void)x; *i = 0; *s = 0; return -5; }
 W int gs_cm_get(int k, unsigned c, unsigned s, unsigned a) { (void)k; (void)c; (void)s; (void)a; return -5; }
 W int gs_cm_take(int *v, void *b, int m) { (void)b; (void)m; *v = 0; return 0; }
+W int gs_cm_set_uint(unsigned c, unsigned s, unsigned a, unsigned v) { (void)c; (void)s; (void)a; (void)v; return -5; }
 W void gs_cm_cancel(void) {}
 W void gs_cm_close(void) {}

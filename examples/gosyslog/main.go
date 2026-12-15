@@ -1,7 +1,7 @@
 // gosyslog prints system events as log lines for a while: thread exits of the whole phone, Connection Monitor
 // events, changes of some Publish & Subscribe system keys, and the files under C:\Logs.
 //
-//	gosyslog [SECONDS] [net]     (default 30; "net": open a TCP connection to make connection events)
+//	gosyslog [SECONDS] [net | iap=N]     (default 30; "net": open a TCP connection to make connection events)
 package main
 
 import (
@@ -9,9 +9,10 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
-	_ "gosym/symbian" // registers the Symbian network for net
+	"gosym/symbian" // also registers the Symbian network for net
 	"gosym/symbian/connmon"
 	"gosym/symbian/proc"
 	"gosym/symbian/property"
@@ -38,6 +39,10 @@ func main() {
 	secs, doNet := 30, false
 	for _, a := range os.Args[1:] {
 		if a == "net" {
+			doNet = true
+		} else if strings.HasPrefix(a, "iap=") {
+			n, _ := strconv.Atoi(a[4:])
+			symbian.SetIAP(n)
 			doNet = true
 		} else if n, err := strconv.Atoi(a); err == nil {
 			secs = n
@@ -98,6 +103,11 @@ func main() {
 			logf("conn", "network registration %s", connmon.Registration(r))
 		} else {
 			logf("conn", "network registration: %v", err)
+		}
+		for _, a := range []uint32{connmon.AttrSignalStrengthThreshold, connmon.AttrBearerAvailabilityThreshold} {
+			if err := m.SetUint(connmon.BearerIdGSM, 0, a, 1); err != nil {
+				logf("conn", "threshold %d: %v", a, err)
+			}
 		}
 		if err := m.Watch(); err != nil {
 			logf("conn", "watch: %v", err)

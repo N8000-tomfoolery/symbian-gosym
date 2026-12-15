@@ -54,10 +54,13 @@ func TestPacketBearers(t *testing.T) {
 }
 
 func TestSymbianTime(t *testing.T) {
-	// 2026-12-15 00:00:00 as a TTime: microseconds since 0001-01-01.
-	want := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
-	us := want.UnixMicro() + 62135596800000000
-	if got := SymbianTime(us); !got.Equal(want) {
+	// Symbian's Unix epoch constant is 1970-01-01.
+	if got := SymbianTime(0x00dcddb30f2f8000); !got.Equal(time.Unix(0, 0)) {
+		t.Fatalf("epoch: got %v", got)
+	}
+	// Regression (S24, 2026-12-15): a connection started that day read as 2027-12-28 with a 0001-01-01 base.
+	want := time.Date(2026, 12, 15, 18, 29, 16, 0, time.UTC)
+	if got := SymbianTime(want.UnixMicro() + 0x00dcddb30f2f8000); !got.Equal(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }

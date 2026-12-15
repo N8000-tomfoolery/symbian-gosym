@@ -73,6 +73,7 @@ int gs_cm_count(void);
 int gs_cm_info(unsigned index, unsigned *id, unsigned *subs);
 int gs_cm_get(int kind, unsigned conn, unsigned sub, unsigned attr);
 int gs_cm_take(int *v, void *buf, int max);
+int gs_cm_set_uint(unsigned conn, unsigned sub, unsigned attr, unsigned v);
 void gs_cm_cancel(void);
 void gs_cm_close(void);
 */
@@ -294,6 +295,9 @@ func CmTake(buf []byte) (v, n int) {
 	var x C.int
 	n = int(C.gs_cm_take(&x, ptr(buf), C.int(len(buf))))
 	return int(x), n
+}
+func CmSetUint(conn, sub, attr, v uint32) int {
+	return int(C.gs_cm_set_uint(C.uint(conn), C.uint(sub), C.uint(attr), C.uint(v)))
 }
 func CmCancel() { C.gs_cm_cancel() }
 func CmClose()  { C.gs_cm_close() }
