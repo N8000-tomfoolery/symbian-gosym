@@ -88,6 +88,7 @@ enum TUiOp {
   EOpAskSecret = 14,  // as EOpAskText, with a secret editor (the characters show as *); no initial text
   EOpForeground = 13, // a = 1 to the front (a = 2: and stay above other apps), 0 to the back
   EOpDescribe = 15,   // result (out): the screen as text lines (TGsDescribe), for test tools (ui.Describe)
+  EOpSetEdit = 16,    // text: the open text dialog's editor text (test tools); KErrNotFound without one
 };
 // Events (UI -> Go).
 enum TUiEv { EEvCommand = 1, EEvSelect = 2, EEvOpen = 3, EEvExit = 4, EEvBack = 5 };
@@ -395,6 +396,8 @@ class CGsTextQuery : public CAknTextQueryDialog {
 public:
   CGsTextQuery(TDes& aText) : CAknTextQueryDialog(aText) {}
   CAknQueryControl* Editor() const { return QueryControl(); }
+  // The editor's text as if typed: the left softkey (OK) follows, as it does for typing.
+  void SetTextL(const TDesC& aText) { QueryControl()->SetTextL(aText); UpdateLeftSoftKeyL(); DrawDeferred(); }
 };
 
 class CGsAppUi;
@@ -532,6 +535,14 @@ public:
       }
       case EOpChoose: return ChooseL(text);
       case EOpDescribe: return DescribeL(c);
+      case EOpSetEdit: {
+        if (!iTextDlg) return KErrNotFound;
+        HBufC* t = Utf16L(text.Ptr(), text.Length());
+        CleanupStack::PushL(t);
+        iTextDlg->SetTextL(*t);
+        CleanupStack::PopAndDestroy(t);
+        return KErrNone;
+      }
       case EOpForeground: {
         RWindowGroup& wg = iEikonEnv->RootWin();
         if (c.iA == 0) { wg.SetOrdinalPosition(-1, ECoeWinPriorityNormal); return KErrNone; }

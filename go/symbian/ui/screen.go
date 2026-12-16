@@ -77,7 +77,17 @@ type Dialog struct {
 	List   *ListView `json:"list,omitempty"` // "choose"
 }
 
-const opDescribe = 15
+const (
+	opDescribe = 15
+	opSetEdit  = 16
+)
+
+// SetDialogText sets the text of the app's open text dialog (AskText, AskSecret) as if it was typed: for test tools.
+// An error when no text dialog is open.
+func (a *App) SetDialogText(text string) error {
+	_, err := a.call(opSetEdit, 0, []byte(text))
+	return err
+}
 
 // Describe returns the app's screen.
 func (a *App) Describe() (*Screen, error) {
@@ -123,6 +133,22 @@ func (a *App) serveScreen() {
 		m := ev.Msg
 		if !m.HasCapability(capSwEvent) {
 			m.Complete(-46) // KErrPermissionDenied
+			continue
+		}
+		if m.Function == 2 { // SetDialogText: arg 0 the text
+			b, err := m.Read(0)
+			if err == nil {
+				err = a.SetDialogText(string(b))
+			}
+			var e *sys.Error
+			switch {
+			case err == nil:
+				m.Complete(0)
+			case errors.As(err, &e):
+				m.Complete(e.Code)
+			default:
+				m.Complete(-2)
+			}
 			continue
 		}
 		b, err := a.describeRaw()
@@ -177,6 +203,26 @@ func ReadScreen(uid uint32, timeout time.Duration) (*Screen, error) {
 		return sc, err
 	}
 	return nil, errors.New("ui: screen description too large")
+}
+
+// SetScreenDialogText sets the text of the open text dialog of the gosym app with UID3 uid (the caller needs the
+// capability SwEvent).
+func SetScreenDialogText(uid uint32, text string, timeout time.Duration) error {
+	s, err := ipc.Connect(ScreenServer(uid), screenVersion, -1)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	p, err := s.Start(2, ipc.In([]byte(text)))
+	if err != nil {
+		return err
+	}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	_, err = p.Wait(deadline)
+	return err
 }
 
 func unescape(s string) string {

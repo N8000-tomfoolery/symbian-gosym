@@ -129,11 +129,20 @@ func Swipe(x0, y0, x1, y1 int, d time.Duration) error {
 	return TouchUp.At(x1, y1)
 }
 
-// Type sends text to the focused app as character events, past the keypad's input method: any character goes, as
-// typed on a full keyboard. Digits on a phone keypad go through the input method instead (Press with their scan
-// codes) when that matters.
+// Type sends text to the focused app as character events (EEventKey). Letters and signs reach editors as typed.
+// Digits do not: the keypad input method takes a digit's character event as a key press of the phone keypad and
+// writes its multi-tap letter ("1.2:3" became ".ad" in a text editor; qembian 2026-12-16). So each digit is a long
+// press of its key (raw key down, 900 ms, up), which enters the digit in text and number editors alike.
+// Key codes such as EKeyBackspace (8) and the arrows (0xf807-0xf80a) can be part of text.
 func Type(text string) error {
 	for _, c := range text {
+		if c >= '0' && c <= '9' {
+			if err := Press(int(c), 900*time.Millisecond); err != nil {
+				return err
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
 		if err := sys.Err("wserv type", sys.WsChar(int(c))); err != nil {
 			return err
 		}
