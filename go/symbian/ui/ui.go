@@ -143,6 +143,7 @@ func Run(f func(app *App) error) error {
 		return err
 	}
 	go a.pollEvents()
+	go a.serveScreen() // the screen as data for test tools (screen.go)
 	return f(a)
 }
 

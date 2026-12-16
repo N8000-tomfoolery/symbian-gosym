@@ -843,7 +843,7 @@ apps.Close(a.UID)                              // as the task switcher does; ret
 
 - Simulated input (`Press`, `KeyDown`, `KeyUp`, `Tap`, `Swipe`, `Touch`, `Type`) needs the capability SwEvent. A
   self-signed package cannot have it: sign with a root the phone trusts. The window server panics a client without
-  it. The screenshot, the window groups and `apps` need no capability; `apps.Kill` needs PowerMgmt [inferred].
+  it. The screenshot, the window groups and `apps` need no capability; `apps.Kill` needs PowerMgmt (without it the kernel panics the caller with KERN-EXEC 46).
 - The window server turns raw touch positions by the screen mode's rotation (`WsPointer::PreProcessEvent`): the
   glue undoes it, so callers give pixels as the screen shows them. Found 2026-12-16 on the 5800 in qembian, whose
   panel is landscape with the UI turned: before the fix, taps landed outside the screen.
@@ -858,6 +858,28 @@ apps.Close(a.UID)                              // as the task switcher does; ret
 
 Verified in qembian and on the S24's 5800 (2026-12-16, apptest agent 0.1.0): screenshots, raw keys, taps on the
 Calculator, app list, start, close and the focused app. Not tested on a real 5800 yet.
+
+## Screen as data (native backend, UI apps)
+
+Every gosym UI app describes its own screen for test tools (`go/symbian/ui/screen.go`, `runtime/uiglue.cpp`
+`EOpDescribe`): the title, the left and right softkeys (label from the command id, screen rectangle), the list rows
+(text, detail, screen rectangle, or none when scrolled out of view), the text view, the Options menu while it is open
+(items, highlight, the `Item.ID`s) and the app's own dialogs (`AskText`, `AskSecret`, `Confirm`, `Choose`: prompt,
+editor text, list rows). A secret editor's text comes out as one `*` per character.
+
+```go
+sc, err := app.Describe()                         // in the app
+sc, err := ui.ReadScreen(0xe5800ac3, 5*time.Second) // from another process (capability SwEvent)
+```
+
+`ui.Run` starts the IPC server `gosym.ui.<UID3>` for it. Only clients with the capability SwEvent may read it: they
+can take screenshots and operate the app anyway. The apptest agent (symbian-apptest) uses it for its locators.
+Softkey labels are known for the standard commands (Options, Back, Exit, Cancel, OK, Select, Yes, No, Done, Close,
+Open, Show); others have only the command id. System prompts (the access point list and other global queries) are
+drawn by the notifier server (`aknnfysrv`), not by the app, so they are not in the description.
+
+Verified in qembian (2026-12-16): the AppTest app's list with rectangles that match the screenshot, its Options menu
+and a text query with the typed text.
 
 ## System events (native backend)
 

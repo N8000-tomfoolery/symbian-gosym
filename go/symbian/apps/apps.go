@@ -1,5 +1,6 @@
 // Package apps lists the installed applications and starts, finds and closes them (RApaLsSession, TApaTaskList).
-// No capability, except Kill (PowerMgmt [unverified]). Native backend only; elsewhere every call returns an error.
+// No capability, except Kill: PowerMgmt (without it the kernel panics the caller, KERN-EXEC 46; verified 2026-12-16).
+// Native backend only; elsewhere every call returns an error.
 package apps
 
 import (
