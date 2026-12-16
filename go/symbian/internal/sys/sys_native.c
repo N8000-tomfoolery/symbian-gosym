@@ -86,3 +86,13 @@ W void gs_gquery_cancel(int q) { (void)q; }
 W void gs_gquery_free(int q) { (void)q; }
 W int gs_gquery_key(int c) { (void)c; return 0; }
 W int gs_ui_background(void) { return 0; }
+W int gs_ws_screen(int *w, int *h) { *w = 0; *h = 0; return -5; }
+W int gs_ws_shot(void *b, int m, int *w, int *h) { (void)b; (void)m; *w = 0; *h = 0; return -5; }
+W int gs_ws_raw(int k, int a, int b) { (void)k; (void)a; (void)b; return -5; }
+W int gs_ws_char(int c) { (void)c; return -5; }
+W int gs_ws_focus(void) { return -5; }
+W int gs_ws_groups(int *i, int m) { (void)i; (void)m; return -5; }
+W int gs_ws_group_name(int id, char *o, int m) { (void)id; (void)o; (void)m; return -5; }
+W int gs_app_list(char *o, int m) { (void)o; (void)m; return -5; }
+W int gs_app_start(unsigned u, const char *a, int l) { (void)u; (void)a; (void)l; return -5; }
+W int gs_app_task(unsigned u, int op) { (void)u; (void)op; return -5; }

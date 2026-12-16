@@ -94,3 +94,14 @@ func GQueryCancel(q int)                                      {}
 func GQueryFree(q int)                                        {}
 func GQueryKey(cmd int) int                                   { return 0 }
 func UIBackground() bool                                      { return false }
+
+func WsScreen() (w, h, r int)              { return 0, 0, notSupported }
+func WsShot(buf []byte) (w, h, r int)      { return 0, 0, notSupported }
+func WsRaw(kind, a, b int) int             { return notSupported }
+func WsChar(code int) int                  { return notSupported }
+func WsFocus() int                         { return notSupported }
+func WsGroups(ids []int32) int             { return notSupported }
+func WsGroupName(id int, buf []byte) int   { return notSupported }
+func AppList(buf []byte) int               { return notSupported }
+func AppStart(uid uint32, args string) int { return notSupported }
+func AppTask(uid uint32, op int) int       { return notSupported }

@@ -71,6 +71,16 @@ void gs_gquery_cancel(int q);
 void gs_gquery_free(int q);
 int gs_gquery_key(int cmd);
 int gs_ui_background(void);
+int gs_ws_screen(int *w, int *h);
+int gs_ws_shot(void *buf, int max, int *w, int *h);
+int gs_ws_raw(int kind, int a, int b);
+int gs_ws_char(int code);
+int gs_ws_focus(void);
+int gs_ws_groups(int *ids, int max);
+int gs_ws_group_name(int id, char *out, int max);
+int gs_app_list(char *out, int max);
+int gs_app_start(unsigned uid, const char *args, int len);
+int gs_app_task(unsigned uid, int op);
 int gs_und_rec_size(void);
 int gs_und_open(void);
 int gs_und_start(void);
@@ -342,3 +352,33 @@ func GQueryKey(cmd int) int { return int(C.gs_gquery_key(C.int(cmd))) }
 
 // UIBackground reports whether a UI build runs without its window (runtime/uiglue.cpp, "gosym:background").
 func UIBackground() bool { return C.gs_ui_background() != 0 }
+
+// The window server and the application architecture (runtime/wsglue.cpp).
+func WsScreen() (w, h, r int) {
+	var cw, ch C.int
+	r = int(C.gs_ws_screen(&cw, &ch))
+	return int(cw), int(ch), r
+}
+func WsShot(buf []byte) (w, h, r int) {
+	var cw, ch C.int
+	r = int(C.gs_ws_shot(ptr(buf), C.int(len(buf)), &cw, &ch))
+	return int(cw), int(ch), r
+}
+func WsRaw(kind, a, b int) int { return int(C.gs_ws_raw(C.int(kind), C.int(a), C.int(b))) }
+func WsChar(code int) int      { return int(C.gs_ws_char(C.int(code))) }
+func WsFocus() int             { return int(C.gs_ws_focus()) }
+func WsGroups(ids []int32) int {
+	if len(ids) == 0 {
+		return int(C.gs_ws_groups(nil, 0))
+	}
+	return int(C.gs_ws_groups((*C.int)(unsafe.Pointer(&ids[0])), C.int(len(ids))))
+}
+func WsGroupName(id int, buf []byte) int {
+	return int(C.gs_ws_group_name(C.int(id), (*C.char)(ptr(buf)), C.int(len(buf))))
+}
+func AppList(buf []byte) int { return int(C.gs_app_list((*C.char)(ptr(buf)), C.int(len(buf)))) }
+func AppStart(uid uint32, args string) int {
+	a, an := cstr(args)
+	return int(C.gs_app_start(C.uint(uid), a, an))
+}
+func AppTask(uid uint32, op int) int { return int(C.gs_app_task(C.uint(uid), C.int(op))) }

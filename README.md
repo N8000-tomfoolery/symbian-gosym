@@ -825,6 +825,35 @@ Verified in qembian (2026-12-16, symbian-ha 0.2.0): the background process start
 kept a WebSocket open after Exit, and showed message queries above the home screen and above the app; IPC reload and
 stop from the app. Not tested on the real 5800 (memory: two processes of the same app).
 
+## Screen, input and applications (native backend)
+
+`gosym/symbian/wserv` reads the screen and simulates input through the window server (`runtime/wsglue.cpp`).
+`gosym/symbian/apps` lists, starts, finds and closes applications (`RApaLsSession`, `TApaTaskList`). Every native
+build links `ws32.lib`, `fbscli.lib`, `apgrfx.lib` and `apparc.lib` for them.
+
+```go
+img, err := wserv.Screenshot()                 // *image.RGBA, the screen as the window server shows it
+wserv.Press(wserv.ScanSelect, 100*time.Millisecond)
+wserv.Tap(120, 300, 80*time.Millisecond)       // screen pixels in the current orientation
+wserv.Type("hello")                            // characters to the focused app
+g, _ := wserv.Focus()                          // the app in front: g.Caption, g.UID, g.Ready
+a, ok, _ := apps.Find("Calculator"); apps.Start(a.UID, "")
+apps.Close(a.UID)                              // as the task switcher does; returns before the app has exited
+```
+
+- Simulated input (`Press`, `KeyDown`, `KeyUp`, `Tap`, `Swipe`, `Touch`, `Type`) needs the capability SwEvent. A
+  self-signed package cannot have it: sign with a root the phone trusts. The window server panics a client without
+  it. The screenshot, the window groups and `apps` need no capability; `apps.Kill` needs PowerMgmt [inferred].
+- The window server turns raw touch positions by the screen mode's rotation (`WsPointer::PreProcessEvent`): the
+  glue undoes it, so callers give pixels as the screen shows them. Found 2026-12-16 on the 5800 in qembian, whose
+  panel is landscape with the UI turned: before the fix, taps landed outside the screen.
+- `Type` sends EEventKey characters with no scan code to the focused window group. Editors take them; apps that read
+  scan codes (the Calculator) do not.
+- Window group names follow `CApaWindowGroupName`: status, UID, caption, document, separated by NUL.
+
+Verified in qembian (2026-12-16, apptest agent 0.1.0 on the 5800): screenshots, raw keys, taps on the Calculator,
+app list, start, close and the focused app. Not tested on a real 5800 yet.
+
 ## System events (native backend)
 
 For logging what the phone does. `examples/gosyslog` shows all of it as one stream of log lines.
