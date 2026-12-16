@@ -605,15 +605,21 @@ public:
     if (items->Count() == 0) { CleanupStack::PopAndDestroy(2, t); return KErrArgument; }
     TInt index = 0;
     CAknListQueryDialog* dlg = new (ELeave) CAknListQueryDialog(&index);
-    dlg->PrepareLC(R_GOSYM_LIST_QUERY);
-    CleanupStack::Pop(items);            // the dialog owns them from here
+    dlg->PrepareLC(R_GOSYM_LIST_QUERY);  // stack: t, items, dlg
+    CleanupStack::Pop(dlg);              // stack: t, items
+    CleanupStack::Pop(items);            // stack: t; the dialog owns the items from here
     dlg->SetItemTextArray(items);
     dlg->SetOwnershipType(ELbmOwnsItemArray);
-    CAknPopupHeadingPane* h = dlg->QueryHeading();
-    if (h) h->SetTextL(heading);
     SetDialog(4, heading, NULL, dlg);
     TInt ok = 0;
-    TRAPD(err, ok = dlg->RunLD());
+    // The dialog goes on the cleanup stack inside the trap, where RunLD pops it: a push outside a trap and a pop
+    // inside it panic (E32USER-CBase 63; seen 2026-12-16 when the list query opened).
+    TRAPD(err, {
+      CleanupStack::PushL(dlg);
+      CAknPopupHeadingPane* h = dlg->QueryHeading();
+      if (h) h->SetTextL(heading);
+      ok = dlg->RunLD();
+    });
     SetDialog(0, KNullDesC, NULL, NULL);
     User::LeaveIfError(err);
     TInt r = ok ? index : KErrCancel;
