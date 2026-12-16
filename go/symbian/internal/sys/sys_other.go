@@ -85,3 +85,12 @@ func TelOpen() int                                 { return notSupported }
 func TelStart(s int) int                           { return notSupported }
 func TelCancel(s int)                              {}
 func TelTake(s int, w *[8]int32, buf []byte) int   { return 0 }
+
+func GNoteShow(typ, tone int, text string) int                { return notSupported }
+func GNoteCancel(id int) int                                  { return notSupported }
+func GQueryStart(header, text string, softkeys, tone int) int { return notSupported }
+func GQueryReq(q int) int                                     { return notSupported }
+func GQueryCancel(q int)                                      {}
+func GQueryFree(q int)                                        {}
+func GQueryKey(cmd int) int                                   { return 0 }
+func UIBackground() bool                                      { return false }

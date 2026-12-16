@@ -93,6 +93,7 @@ compiler = "tinygo"       # tinygo, go or tinygo-native
 capabilities = []         # user capabilities only, e.g. ["NetworkServices"]
 console = true            # text console window on the phone
 heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap)
+background_heap_mb = 64   # ui = true: heap_mb of the app's background process (ui.StartBackgroundProcess); default heap_mb
 iap = 0                   # native networking: access point id; 0 = the phone asks at the first network use
 nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (Go's own: HTTP/2; section "HTTP/2")
 http = "system"           # native: net/http's default transport: system (the phone's HTTP stack) or go (section "System HTTP")
@@ -165,7 +166,8 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 | `gosym/symbian/hwrm` | Vibration (`Vibrate`, `StopVibra`, `VibraEnabled`) and lights (`LightOn`, `LightOff`, `LightBlink` of the display / keyboard) through S60's Hardware Resource Manager. No capability. Section "Alerts". Power state: `ReadPowerState`, `WatchPowerState` (battery level 0-7, battery status, charging status). Section "Telephony and power state" |
 | `gosym/symbian/telephony` | The ETel third-party API (`CTelephony`): `BatteryInfo`, `SignalStrength`, `Indicator`, `FlightMode`, `NetworkRegistration`, `NetworkName`, `OperatorName`, `PhoneID`, and `Notify...` for the next change of each; `NetworkInfo` and `SubscriberID` need ReadDeviceData. Section "Telephony and power state" |
 | `gosym/symbian/sound` | Tones (`Tone`, also dual), sound files (`File`) and sounds from memory (`Data`, `PCM16WAV`) through MMF, with volume, priority and preference, repeats; `Wait`, `Stop`, `Playing`. One sound at a time. Section "Alerts" |
-| `gosym/symbian/ui` | The S60 (Avkon) UI for `ui = true`: `Run`, title, a list (one or two lines per row), the Options menu, softkeys, notes, `Events()` (menu command, select, open, Exit, Back), `Foreground`/`Background`. Section "User interface" |
+| `gosym/symbian/ui` | The S60 (Avkon) UI for `ui = true`: `Run`, title, a list (one or two lines per row), the Options menu, softkeys, notes, `Events()` (menu command, select, open, Exit, Back), `Foreground`/`Background`; the app's EXE as a background process without its window (`StartBackgroundProcess`, `BackgroundProcess`). Section "User interface" |
+| `gosym/symbian/globalnote` | Global notes and message queries (`CAknGlobalNote`, `CAknGlobalMsgQuery`): `Show`, `Cancel`, `MsgQuery`. Above any app, from any program. Section "Global notes and the background process" |
 
 Waiting (an IPC call, a property change) never blocks the program: the packages poll the request and let other
 goroutines run in between (`internal/sys.Await`: yield, then sleeps of 1 to 20 ms). An IPC server runs in a helper
@@ -679,6 +681,34 @@ Findings on the 5800 (qembian, 2026-12-15):
   Neither can be overridden by an application.
 - The End (red) key closes a gosym UI app; an app that must keep running (an alert receiver) has to stay alive or
   be started again [open].
+
+## Global notes and the background process (native backend)
+
+`gosym/symbian/globalnote` shows notes and message queries through the Avkon notifier server (`runtime/noteglue.cpp`,
+`aknnotify.lib`), so they appear above whatever app is in front and need no window of their own: a console program,
+an IPC server, or the background process below can use them. No capability.
+
+```go
+globalnote.Show(globalnote.Information, "Saved", globalnote.ToneDefault)        // returns at once
+key, err := globalnote.MsgQuery(ctx, "Front door", "Someone rang.", globalnote.OK, globalnote.QueryConfirmationTone)
+```
+
+`MsgQuery` waits for a softkey (only the calling goroutine waits; ctx ending takes the query off the screen). The
+phone shows one global query at a time and queues the others.
+
+**The app's background process.** The End key and Exit close a UI app. For work that must go on (a push channel, a
+watcher), `ui.StartBackgroundProcess(args...)` starts the app's own EXE a second time with the token
+`gosym:background`: `uiglue.cpp` then runs Go without Avkon (as a program without a console) and `ui.Run` returns
+`ErrNoUI`, so main checks `ui.BackgroundProcess()` first. Same EXE, so the same SID, private directory and
+capabilities as the app: it can read the app's files. Its heap limit is `background_heap_mb` (a quarter is the Go
+heap). The process rendezvous at once, so `StartBackgroundProcess` returns when it runs. The phone does not stop a
+second one: use an IPC server name (`gosym/symbian/ipc`) as the single-instance check and as the app's control
+channel (check `Message.ClientSID()`). The access point query can appear in the background process; pass the app's
+`symbian.IAP()` as an argument and call `symbian.SetIAP` there.
+
+Verified in qembian (2026-12-16, symbian-ha 0.2.0): the background process started from the app with the app's IAP,
+kept a WebSocket open after Exit, and showed message queries above the home screen and above the app; IPC reload and
+stop from the app. Not tested on the real 5800 (memory: two processes of the same app).
 
 ## System events (native backend)
 

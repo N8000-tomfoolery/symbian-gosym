@@ -60,6 +60,10 @@ int gs_ui_next(int*, int*, int*) { return KErrNotSupported; }
 
 TInt GosymCreateWorker(RThread& aThread);   // e32glue.cpp
 void GsWakeWorker();                         // symrt.cpp
+extern "C" int gs_background, gs_heap_mb;    // e32glue.cpp
+#ifndef GOSYM_BG_HEAP_MB
+#define GOSYM_BG_HEAP_MB GOSYM_HEAP_MB
+#endif
 
 // Calls (Go -> UI). Arguments: a (int), the bytes p[0..len) (UTF-8 text). Result: >= 0 or an error code. Calls with
 // a text result write it as UTF-8 to out[0..outmax) and return its length (KErrOverflow when it does not fit).
@@ -576,6 +580,7 @@ extern "C" {
 
 // Queue a call; returns a call id for gs_ui_poll. Go keeps p and out alive until the call is done.
 int gs_ui_call(int op, int a, const void* p, int len, void* out, int outmax) {
+  if (gs_background) return KErrNotSupported;   // no window: ui.Run gives ErrNoUI
   gUiLock.Wait();
   TInt id = 0;
   while (id < KMaxCalls && gCall[id].iState != 0) id++;
@@ -619,7 +624,41 @@ int gs_ui_next(int* kind, int* id, int* index) {
 
 }  // extern "C"
 
+// The app's background mode: started with "gosym:background" on the command line (ui.StartBackgroundProcess), the EXE
+// runs Go without Avkon, like a program without a console. Same EXE, so the same SID, private directory and
+// capabilities as the app. It rendezvous at once, so the starter goes on.
+static TBool BackgroundRequested() {
+  TInt len = User::CommandLineLength();
+  if (len <= 0) return EFalse;
+  HBufC* cl = HBufC::New(len);
+  if (!cl) return EFalse;
+  TPtr p = cl->Des();
+  User::CommandLine(p);
+  TBool r = p.Find(_L("gosym:background")) >= 0;
+  delete cl;
+  return r;
+}
+
+static TInt RunBackground() {
+  gs_background = 1;
+  gs_heap_mb = GOSYM_BG_HEAP_MB;
+  RProcess::Rendezvous(KErrNone);
+  RThread t;
+  TInt r = GosymCreateWorker(t);
+  if (r != KErrNone) { RDebug::Printf("gosym: worker thread %d", r); return r; }
+  TRequestStatus s;
+  t.Logon(s); t.Resume(); User::WaitForRequest(s);
+  TInt code = t.ExitReason();
+  if (t.ExitType() == EExitPanic) {
+    TExitCategoryName cat = t.ExitCategory();
+    RDebug::Print(_L("gosym: worker panic %S %d"), &cat, code);
+  }
+  t.Close();
+  return code;
+}
+
 GLDEF_C TInt E32Main() {
+  if (BackgroundRequested()) return RunBackground();
   // symdev gives a 1 MB heap; Avkon gets 8 MB at most (as navi5800). Go has its own heap in the worker.
   RHeap* heap = UserHeap::ChunkHeap(NULL, 0x10000, 0x800000);
   if (heap) User::SwitchHeap(heap);

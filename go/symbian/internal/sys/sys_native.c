@@ -78,3 +78,11 @@ W int gs_tel_open(void) { return -5; }
 W int gs_tel_start(int s) { (void)s; return -5; }
 W int gs_tel_take(int s, int *w, void *b, int m) { (void)s; (void)w; (void)b; (void)m; return 0; }
 W void gs_tel_cancel(int s) { (void)s; }
+W int gs_gnote_show(int t, int o, const char *x, int l) { (void)t; (void)o; (void)x; (void)l; return -5; }
+W int gs_gnote_cancel(int id) { (void)id; return -5; }
+W int gs_gquery_start(const char *h, int hl, const char *t, int tl, int s, int o) { (void)h; (void)hl; (void)t; (void)tl; (void)s; (void)o; return -5; }
+W int gs_gquery_req(int q) { (void)q; return -5; }
+W void gs_gquery_cancel(int q) { (void)q; }
+W void gs_gquery_free(int q) { (void)q; }
+W int gs_gquery_key(int c) { (void)c; return 0; }
+W int gs_ui_background(void) { return 0; }

@@ -104,6 +104,7 @@ load() {
   [ -z "$ICON" ] || [ -f "$P/$ICON" ] || die "icon: no file $P/$ICON"
   case $UI in true|false) ;; *) die "ui must be true or false (got '$UI')";; esac
   CAPS_RAW=$(cfg capabilities "[]"); CONSOLE=$(cfg console true); HEAP_MB=$(cfg heap_mb 64); VERSION=$(cfg version 1.0.0)
+  BG_HEAP_MB=$(cfg background_heap_mb "$HEAP_MB"); [[ $BG_HEAP_MB =~ ^[0-9]+$ ]] || die "background_heap_mb must be a number"
   IAP=$(cfg iap 0); [[ $IAP =~ ^[0-9]+$ ]] || die "iap must be a number (0 = ask)"
   DEBUG=$(cfg debug false); [ -n "$DEBUG_OPT" ] && DEBUG=$DEBUG_OPT
   NETHTTP=$(cfg nethttp tinygo)   # native: tinygo (TinyGo's reduced net/http) or go (Go's own, with HTTP/2)
@@ -338,6 +339,7 @@ go_to_native() {
   put "$G/runtime/hwrmglue.cpp" "$S/src/hwrmglue.cpp"; put "$G/runtime/soundglue.cpp" "$S/src/soundglue.cpp"
   put "$G/runtime/undglue.cpp" "$S/src/undglue.cpp"; put "$G/runtime/connmonglue.cpp" "$S/src/connmonglue.cpp"
   put "$G/runtime/httpglue.cpp" "$S/src/httpglue.cpp"; put "$G/runtime/telglue.cpp" "$S/src/telglue.cpp"
+  put "$G/runtime/noteglue.cpp" "$S/src/noteglue.cpp"
   local x h
   for x in $XSRC; do
     [ -f "$P/$x" ] || die "sources: no file $P/$x"
@@ -353,6 +355,7 @@ go_to_native() {
 #define GOSYM_CONSOLE $([ "$CONSOLE" = true ] && echo 1 || echo 0)
 #define GOSYM_IAP $IAP
 #define GOSYM_UI $([ "$UI" = true ] && echo 1 || echo 0)
+#define GOSYM_BG_HEAP_MB $BG_HEAP_MB
 #define GOSYM_UID3 $UID3
 EOF
   put "$B/rt/gosym-config.h" "$S/inc/gosym-config.h"
@@ -507,7 +510,7 @@ privileged() {
 symdev_project() {
   local t=$B/rt sources="e32glue.cpp wasi.c app.c wasm-rt-impl.c wasm-rt-mem-impl.c"
   local libs="euser.lib libc.lib libm.lib libpthread.lib charconv.lib random.lib hal.lib"
-  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp undglue.cpp connmonglue.cpp telglue.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib connmon.lib etel3rdparty.lib"; fi
+  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp undglue.cpp connmonglue.cpp telglue.cpp noteglue.cpp"; libs="$libs esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib connmon.lib etel3rdparty.lib aknnotify.lib"; fi
   if [ "$BACKEND" = native ] && [ "${SYSHTTP:-false}" = true ]; then sources="$sources httpglue.cpp"; libs="$libs http.lib inetprotutil.lib bafl.lib"; fi
   local res=""
   if [ "$UI" = true ]; then

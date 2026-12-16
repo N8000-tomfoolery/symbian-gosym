@@ -63,6 +63,14 @@ int gs_tel_open(void);
 int gs_tel_start(int s);
 int gs_tel_take(int s, int *w, void *buf, int max);
 void gs_tel_cancel(int s);
+int gs_gnote_show(int type, int tone, const char *text, int len);
+int gs_gnote_cancel(int id);
+int gs_gquery_start(const char *h, int hl, const char *t, int tl, int softkeys, int tone);
+int gs_gquery_req(int q);
+void gs_gquery_cancel(int q);
+void gs_gquery_free(int q);
+int gs_gquery_key(int cmd);
+int gs_ui_background(void);
 int gs_und_rec_size(void);
 int gs_und_open(void);
 int gs_und_start(void);
@@ -315,3 +323,22 @@ func TelCancel(s int)    { C.gs_tel_cancel(C.int(s)) }
 func TelTake(s int, w *[8]int32, buf []byte) int {
 	return int(C.gs_tel_take(C.int(s), (*C.int)(unsafe.Pointer(&w[0])), ptr(buf), C.int(len(buf))))
 }
+
+// Global notes and message queries (runtime/noteglue.cpp).
+func GNoteShow(typ, tone int, text string) int {
+	t, tn := cstr(text)
+	return int(C.gs_gnote_show(C.int(typ), C.int(tone), t, tn))
+}
+func GNoteCancel(id int) int { return int(C.gs_gnote_cancel(C.int(id))) }
+func GQueryStart(header, text string, softkeys, tone int) int {
+	h, hn := cstr(header)
+	t, tn := cstr(text)
+	return int(C.gs_gquery_start(h, hn, t, tn, C.int(softkeys), C.int(tone)))
+}
+func GQueryReq(q int) int   { return int(C.gs_gquery_req(C.int(q))) }
+func GQueryCancel(q int)    { C.gs_gquery_cancel(C.int(q)) }
+func GQueryFree(q int)      { C.gs_gquery_free(C.int(q)) }
+func GQueryKey(cmd int) int { return int(C.gs_gquery_key(C.int(cmd))) }
+
+// UIBackground reports whether a UI build runs without its window (runtime/uiglue.cpp, "gosym:background").
+func UIBackground() bool { return C.gs_ui_background() != 0 }

@@ -26,6 +26,13 @@ static TBool gDebugWait = EFalse;
 // this to 1, so that symbols and breakpoints are in place before Go starts.
 extern "C" { volatile int gosym_debug_go = 0; }
 const TUint KGosymDebugKey = 0xD0;
+// A UI build started with "gosym:background" runs Go without its window (uiglue.cpp E32Main), with the heap of
+// background_heap_mb. gs_heap_mb is the worker's heap limit; native.c caps the Go heap at a quarter of it.
+extern "C" {
+int gs_background = 0;
+int gs_heap_mb = GOSYM_HEAP_MB;
+int gs_ui_background(void) { return gs_background; }
+}
 
 // ---- arguments: argv[0] = GOSYM_NAME, the rest from the process command line (spaces, "quotes") ----
 const TInt KMaxArgs = 32;
@@ -57,6 +64,7 @@ static void ParseArgs() {
     *end = 0;
     if (strcmp(start, "gosym:nowait") == 0) gWait = EFalse;
     else if (strcmp(start, "gosym:debugwait") == 0) gDebugWait = ETrue;
+    else if (strcmp(start, "gosym:background") == 0) gs_background = 1;
     else gArgv[gArgc++] = start;
   }
 }
@@ -206,7 +214,7 @@ static TInt Worker(TAny*) {
 
 // The worker thread, suspended. A UI build (GOSYM_UI, uiglue.cpp) starts it from its app UI and has its own E32Main.
 TInt GosymCreateWorker(RThread& aThread) {
-  return aThread.Create(_L("gosym"), Worker, 0x14000, 0x10000, GOSYM_HEAP_MB * 0x100000, NULL);
+  return aThread.Create(_L("gosym"), Worker, 0x14000, 0x10000, gs_heap_mb * 0x100000, NULL);
 }
 
 #if !GOSYM_UI
