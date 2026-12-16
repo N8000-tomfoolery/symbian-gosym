@@ -344,9 +344,16 @@ optimized path treats as fatal. QUIC's TLS runs in the program (Go's `crypto/tls
 
 ## gRPC (native backend)
 
-[grpc-go](https://github.com/grpc/grpc-go) v1.82.0 builds and runs as a client: `examples/gogrpc` (health checks to a
-server on the PC, plaintext and TLS). grpc-go has its own HTTP/2 transport on `net`; it does not use `net/http` or
-the phone's HTTP framework (section "System HTTP").
+[grpc-go](https://github.com/grpc/grpc-go) v1.82.0 builds and runs as a client: `examples/gogrpc` (health checks and
+streaming tests of an own `.proto` service against a server on the PC, plaintext and TLS).
+
+- **Not through the phone's HTTP stack.** grpc-go has its own HTTP/2 transport on a `net.Conn` and never calls
+  `net/http`'s client, so `http = "system"` (section "System HTTP") and gohttp do not apply to it; a gRPC program
+  links the system transport only because grpc-go imports `net/http`. The system transport could not carry gRPC
+  anyway: request bodies are read completely before the request starts (no client or bidirectional streaming), and
+  responses are HTTP/1.1 without trailers (gRPC's status). TLS can still be the phone's: dial with `symbian.DialTLS`
+  (`examples/gogrpc/systls.go`). Checked: with gohttp's request feed on, a gogrpc run left no record, a plain
+  `http.Get` right after it did.
 
 - **Module patches** (`runtime/modpatches`, its README): grpc-go and protobuf-go use parts of Go that TinyGo does not
   have. gosym patches them by itself when a native build uses the listed versions (grpc v1.82.0, protobuf
@@ -374,14 +381,19 @@ the phone's HTTP framework (section "System HTTP").
   program starts with an empty environment, and grpc-go reads its variables in package init, before `main` can call
   `os.Setenv`. Configure gRPC in code instead (`grpclog.SetLoggerV2`, dial and server options).
 - **Size**: 1.4 MB EXE for the health client (about 2.4 MB of ARM code before compression).
-- `gosym test --arm` of a program with gRPC: LLVM 20 fails on grpc-go's float code for GOARM=6 ("Cannot select ...
-  setcc"); phone builds (GOARM=5, soft float) are not affected. A GOARM=5 test binary under qemu-arm works with
-  `__sync_*` stand-ins (as in `runtime/native.c`).
+- `gosym test --arm` of a program with gRPC: LLVM 20 fails on grpc-go's float `min`/`max` ("Cannot select ...
+  setcc"). Phone builds replace these calls (`fpu = "vfp"`, section "Floating point"); `test --arm` builds the test
+  binary without that step. A GOARM=5 test binary under qemu-arm works with `__sync_*` stand-ins (as in
+  `runtime/native.c`).
 - Verified in qembian (5800 RM-356, 2026-12-15, `examples/gogrpc`): plaintext: 3 health checks, 329/13/122 ms, then
   `Close` in 144 ms; TLS through symbian-gotls: TLS 1.3 TLS_CHACHA20_POLY1305_SHA256 with ALPN `h2` (server log),
   checks 1.37 s (with gotlsd's start)/17/11 ms. In-process
-  client and server under qemu-arm (GOARM=5): 40 ms, 1 ms, 0.5 ms. Not tested: streaming RPCs, own `.proto`
-  services, a gRPC server on the phone, the real 5800.
+  client and server under qemu-arm (GOARM=5): 40 ms, 1 ms, 0.5 ms.
+- Streaming, verified in qembian 2026-12-16 (`fpu = "vfp"` build): all 13 tests of `examples/gogrpc/stream.go` pass
+  in plaintext, over TLS through symbian-gotls, and with gohttp installed as well: unary up to 1 MB, server and client
+  streams of 4 MB with every chunk checked, bidirectional ping-pong, four streams and a download at once on one
+  connection, cancel, deadline, error status with a UTF-8 message. 4 MB down: 6.6 MB/s plaintext, 1.8 MB/s through
+  gotlsd (QEMU; numbers in the example's README). Not tested: a gRPC server on the phone, the real 5800.
 
 ## Memory (native backend)
 

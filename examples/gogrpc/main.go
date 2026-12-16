@@ -1,10 +1,11 @@
-// gogrpc: gRPC health checks from the 5800 (grpc-go, built with gosym's module patches).
+// gogrpc: gRPC from the 5800 (grpc-go, built with gosym's module patches): health checks, then the Stream service
+// tests (stream.go: every call type, large messages, parallel streams, cancellation, deadlines, error statuses).
 //
 //	gogrpc [TARGET [SERVERNAME]]
 //
 // TARGET: host:port of a gRPC server (default 10.0.3.2:50051, the PC as qembian's Wi-Fi sees it). With SERVERNAME:
 // TLS through the phone's TLS stack (systls.go), SERVERNAME for SNI and the certificate check. Without: plaintext.
-// PC side: test-server.sh (plaintext on 50051, TLS on 50052 with a test CA).
+// PC side: test-server.sh (plaintext on 50051, TLS on 50052 with a test CA). Exit status 1 when a test failed.
 package main
 
 import (
@@ -51,7 +52,6 @@ func main() {
 	if err != nil {
 		fail("client", err)
 	}
-	defer conn.Close()
 	fmt.Println("gRPC to", target, "("+mode+")")
 	c := healthpb.NewHealthClient(conn)
 	for i := 0; i < 3; i++ {
@@ -63,6 +63,13 @@ func main() {
 			fail("Check", err)
 		}
 		fmt.Println("Check:", r.GetStatus(), "in", time.Since(t).Round(time.Millisecond))
+	}
+	failed := streamTests(conn)
+	t := time.Now()
+	conn.Close()
+	fmt.Println("closed in", time.Since(t).Round(time.Millisecond))
+	if failed > 0 {
+		os.Exit(1)
 	}
 	fmt.Println("done")
 }

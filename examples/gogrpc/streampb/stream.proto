@@ -1,0 +1,37 @@
+// The streaming test service of examples/gogrpc: one method per gRPC call type. Every chunk carries its sequence
+// number and the CRC-32 (IEEE) of its data, so both sides can check each message.
+// Regenerate: examples/gogrpc/streampb/generate.sh
+syntax = "proto3";
+
+package gogrpc.stream;
+
+option go_package = "gogrpc/streampb";
+
+message Chunk {
+  int32 seq = 1;
+  bytes data = 2;
+  uint32 crc32 = 3;
+  // Echo: when set, the server answers with this gRPC status code and message instead (status test).
+  int32 fail_code = 4;
+  string fail_message = 5;
+}
+
+message DownloadRequest {
+  int32 count = 1;        // chunks to send
+  int32 size = 2;         // bytes per chunk
+  int32 interval_ms = 3;  // pause between chunks
+}
+
+message UploadSummary {
+  int32 count = 1;   // chunks received
+  int64 bytes = 2;   // data bytes received
+  uint32 crc32 = 3;  // CRC-32 over all data, in order
+  int32 bad = 4;     // chunks whose crc32 did not match their data
+}
+
+service Stream {
+  rpc Echo(Chunk) returns (Chunk);                     // unary
+  rpc Download(DownloadRequest) returns (stream Chunk); // server streaming
+  rpc Upload(stream Chunk) returns (UploadSummary);     // client streaming
+  rpc Chat(stream Chunk) returns (stream Chunk);        // bidirectional: each chunk back at once
+}

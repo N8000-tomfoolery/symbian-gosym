@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The PC side of examples/gogrpc, on 127.0.0.1 only (qembian's slirp shows it to the phone as 10.0.3.2): gRPC health
-# servers, plaintext on 50051 and TLS on 50052. Makes a test CA and a server certificate (grpctest.lan, IP 10.0.3.2)
-# in build/test-certs on the first run; the phone's TLS stack must trust build/test-certs/ca.pem (README.md).
+# The PC side of examples/gogrpc, on 127.0.0.1 only (qembian's slirp shows it to the phone as 10.0.3.2): gRPC servers
+# with the health and Stream services, plaintext on 50051 and TLS on 50052. Makes a test CA and a server certificate
+# (grpctest.lan, IP 10.0.3.2) in build/test-certs on the first run; the phone's TLS stack must trust
+# build/test-certs/ca.pem (README.md).
 # Stop with Ctrl-C.
 set -eu
 cd "$(dirname "$0")"

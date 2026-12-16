@@ -1,6 +1,7 @@
-// The PC side of examples/gogrpc: gRPC health servers on 127.0.0.1 (qembian's Wi-Fi shows it to the phone as
-// 10.0.3.2): plaintext on 50051, TLS on 50052 with CERTDIR/server.pem and server.key (test-server.sh makes them).
-// Each call is logged with the TLS version, cipher suite, ALPN protocol and server name.
+// The PC side of examples/gogrpc: gRPC servers on 127.0.0.1 (qembian's Wi-Fi shows it to the phone as 10.0.3.2)
+// with the health service and the Stream test service (streampb): plaintext on 50051, TLS on 50052 with
+// CERTDIR/server.pem and server.key (test-server.sh makes them). Each call is logged with its result, duration and
+// the connection's TLS version, cipher suite, ALPN protocol and server name.
 //
 //	server CERTDIR
 //
@@ -15,13 +16,28 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+
+	pb "gogrpc/streampb"
 )
+
+// connInfo describes the call's connection: plain, or the TLS parameters.
+func connInfo(ctx context.Context) string {
+	p, _ := peer.FromContext(ctx)
+	sec := "plain"
+	if ti, ok := p.AuthInfo.(credentials.TLSInfo); ok {
+		st := ti.State
+		sec = tls.VersionName(st.Version) + " " + tls.CipherSuiteName(st.CipherSuite) + " alpn=" + st.NegotiatedProtocol + " sni=" + st.ServerName
+	}
+	return p.Addr.String() + " [" + sec + "]"
+}
 
 func main() {
 	if len(os.Args) != 2 {
@@ -46,16 +62,20 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		opts := []grpc.ServerOption{grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
-			p, _ := peer.FromContext(ctx)
-			sec := "plain"
-			if ti, ok := p.AuthInfo.(credentials.TLSInfo); ok {
-				st := ti.State
-				sec = tls.VersionName(st.Version) + " " + tls.CipherSuiteName(st.CipherSuite) + " alpn=" + st.NegotiatedProtocol + " sni=" + st.ServerName
-			}
-			log.Printf("%s: call %s from %v [%s]", addr, info.FullMethod, p.Addr, sec)
-			return h(ctx, req)
-		})}
+		opts := []grpc.ServerOption{
+			grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+				t := time.Now()
+				resp, err := h(ctx, req)
+				log.Printf("%s: %s from %s: %v in %v", addr, info.FullMethod, connInfo(ctx), status.Code(err), time.Since(t).Round(time.Millisecond))
+				return resp, err
+			}),
+			grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+				t := time.Now()
+				err := h(srv, ss)
+				log.Printf("%s: %s (stream) from %s: %v in %v", addr, info.FullMethod, connInfo(ss.Context()), status.Code(err), time.Since(t).Round(time.Millisecond))
+				return err
+			}),
+		}
 		if creds != nil {
 			opts = append(opts, creds)
 		}
@@ -63,7 +83,8 @@ func main() {
 		hs := health.NewServer()
 		hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 		healthpb.RegisterHealthServer(s, hs)
-		log.Printf("grpc health server on %s", addr)
+		pb.RegisterStreamServer(s, streamServer{})
+		log.Printf("gRPC server (health, Stream) on %s", addr)
 		go func() { log.Fatal(s.Serve(l)) }()
 	}
 	mk("127.0.0.1:50051", nil)
