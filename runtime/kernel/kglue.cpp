@@ -421,6 +421,8 @@ static void SleepNs(TUint64 ns)
 	NKern::Sleep((TUint32)t);
 	}
 
+int gs_gc_percent = 0;   // runtime/heap_gosym.go: TinyGo's own heap growth rule in drivers
+
 // The heap: TinyGo asks for 1 GB and halves until it gets a region; one block from the kernel heap, zeroed. All of it
 // is there at once, so the commit hook of tinygo-patches.sh patch 9 (on demand in user programs) has nothing to do.
 int gs_heap_commit(unsigned)

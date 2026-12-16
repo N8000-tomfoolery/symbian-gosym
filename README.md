@@ -104,6 +104,7 @@ http = "system"           # native: net/http's default transport: system (the ph
 gc = "precise"            # native: TinyGo's GC, precise (default) or conservative (section "Memory")
 fpu = "vfp"               # native: floating point on the VFP (default) or soft (section "Floating point")
 stack_kb = 64             # native: the stack of every goroutine in KB (section "Goroutine stacks")
+gc_percent = 100          # native: heap growth after a collection, free space as % of live data (section "Memory")
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
@@ -405,6 +406,26 @@ streaming tests of an own `.proto` service against a server on the PC, plaintext
   peak stays committed until the program ends. Measured in qembian (both kernels), as the free RAM that another
   program sees: a small running program 16.8 MB before, 0.45 MB now; a program that allocates 12 MB takes RAM as it
   grows, up to the 16 MB region.
+- The GC's cost (2026-12-16, measured with `tools/insncount` on `tests/workload`: about 14% of the program's
+  instructions before, 9% after). Patch 12 of `runtime/tinygo-patches.sh`: (a) the globals are scanned without the
+  writable Go globals that cannot hold a pointer (`runtime/irgc` lists those of 256 bytes or more, following named
+  types; large pointer-free fields of a struct count too). Crypto tables (P-256 88 KB, Ed25519 38 KB) are random
+  numbers: scanned word by word they looked like pointers and kept dead objects alive. Go's own GC is precise for
+  globals as well, so a pointer kept only as `uintptr` or bytes in a global keeps nothing alive there either.
+  `GOSYM_NOGC_GLOBALS=0` scans them again (comparisons). (b) `gc_percent` (default 100, Go's GOGC): after a
+  collection the heap grows until its free space is that percentage of the live data; TinyGo's own rule (`0`) is
+  about 50. (c) `runtime.ReadMemStats` counts collections (`NumGC`). Measured, the same work in each build:
+
+  | Build | Instructions | Collections | Heap at the end |
+  |---|---|---|---|
+  | before (all globals, TinyGo's rule) | 8543 M | 967 | 2142 KB |
+  | pointer-free globals skipped | -2.5% | 1411 | 905 KB |
+  | gc_percent 100 | -4.1% | 576 | 2142 KB |
+  | gc_percent 200 | -6.0% | 380 | 2855 KB |
+  | both (the default) | -6.0% | 644 | 1606 KB |
+
+  A small daemon that should use the least RAM: a lower `gc_percent` (50, or 0); a program that allocates much: a
+  higher one.
 - `gc = "precise"` in `gosym.toml` (the default since 2026-12-15; `"conservative"` is still there): TinyGo's precise
   GC knows which words of a heap object are pointers. On 32 bits this matters: with the conservative GC every word that looks like an address in
   the heap counts as a pointer, and random data (TLS records, QUIC packets, the P-256 table in `.data`) hits a

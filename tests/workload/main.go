@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -55,7 +56,10 @@ func timeIt(name string, n int, f func()) {
 
 func stacks(after string) {
 	size, max, live := symbian.StackStats()
-	fmt.Printf("workload stack after %-6s %d of %d bytes used at most, %d goroutines live\n", after+":", max, size, live)
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	fmt.Printf("workload stack after %-6s %d of %d bytes used at most, %d goroutines live; GC: %d collections, heap %d KB\n",
+		after+":", max, size, live, m.NumGC, m.HeapSys/1024)
 }
 
 func must(err error) {

@@ -225,3 +225,26 @@ f=$src/internal/task/task_stack_unicore.go
 own "$f"
 perl -0pi -e 's{(\tif \*currentTask\.state\.canaryPtr != stackCanary \{\n\t\truntimePanic\("goroutine stack overflow"\)\n\t\}\n)}{$1\tif !gosymStackWarned \&\& gosymNearEnd(currentTask) { // gosym (patch 11)\n\t\tgosymStackWarned = true\n\t\tprintln("gosym: a goroutine came within", gosymRedZone, "bytes of the end of its stack of", int(gosymStackSize/1024), "KB: raise stack_kb in gosym.toml")\n\t}\n}' "$f"
 grep -q 'gosymNearEnd(currentTask)' "$f" || fail "task_stack_unicore.go: Pause not patched (11)"
+
+# 12. The GC's cost (README "Memory"; measured with tools/insncount: about 14% of a TLS workload's instructions). (a)
+#     Collections are counted (MemStats.NumGC; TinyGo had no count). (b) After a collection the heap grows until its
+#     free space is gs_gc_percent of the live data (gosym.toml gc_percent, Go's GOGC; 0 = TinyGo's own rule).
+#     (c) The globals are scanned without the pointer-free ones that runtime/irgc lists (gosym_nogc).
+cp "$rt/gc_gosym_roots_other.go" "$src/runtime/gc_gosym_roots_other.go"
+cp "$rt/gc_gosym_grow_other.go" "$src/runtime/gc_gosym_grow_other.go"
+f=$src/runtime/gc_blocks.go
+own "$f"
+perl -0pi -e 's{(func runGC\(\) \(freeBytes uintptr\) \{\n)}{var gosymNumGC uint32 // gosym (patch 12)\n\n$1\tgosymNumGC++\n}' "$f"
+perl -0pi -e 's{\t\t\tif freeBytes < heapSize/3 \{\n\t\t\t\t// Ensure there is at least 33% headroom\.\n\t\t\t\t// This percentage was arbitrarily chosen, and may need to\n\t\t\t\t// be tuned in the future\.\n\t\t\t\tgrowHeap\(\)\n\t\t\t\}\n}{\t\t\tgosymGrowAfterGC(freeBytes, heapSize) // gosym (patch 12): gc_percent\n}' "$f"
+perl -0pi -e 's{(\tm\.TotalAlloc = gcTotalAlloc\n)}{$1\tm.NumGC = gosymNumGC // gosym (patch 12)\n}' "$f"
+grep -q 'gosymNumGC++' "$f" || fail "gc_blocks.go: runGC not patched (12)"
+grep -q 'gosymGrowAfterGC(freeBytes, heapSize)' "$f" || fail "gc_blocks.go: alloc not patched (12)"
+grep -q 'm.NumGC = gosymNumGC' "$f" || fail "gc_blocks.go: ReadMemStats not patched (12)"
+f=$src/runtime/gc_stack_raw.go
+own "$f"
+perl -0pi -e 's{\tfindGlobals\(markRoots\)\n}{\tfindGlobals(gosymMarkGlobals) // gosym (patch 12): without the pointer-free globals\n}' "$f"
+grep -q 'findGlobals(gosymMarkGlobals)' "$f" || fail "gc_stack_raw.go: gcMarkReachable not patched (12)"
+f=$src/runtime/mstats.go
+own "$f"
+perl -0pi -e 's{(\n\tTotalAlloc uint64\n)}{$1\n\t// NumGC is the number of completed GC cycles (gosym, patch 12).\n\tNumGC uint32\n}' "$f"
+grep -q 'NumGC uint32' "$f" || fail "mstats.go: MemStats not patched (12)"

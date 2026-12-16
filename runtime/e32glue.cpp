@@ -31,6 +31,10 @@ const TUint KGosymDebugKey = 0xD0;
 extern "C" {
 int gs_background = 0;
 int gs_heap_mb = GOSYM_HEAP_MB;
+#ifndef GOSYM_GC_PERCENT
+#define GOSYM_GC_PERCENT 0
+#endif
+int gs_gc_percent = GOSYM_GC_PERCENT;   // runtime/heap_gosym.go gosymGrowAfterGC (gosym.toml gc_percent)
 int gs_ui_background(void) { return gs_background; }
 }
 
