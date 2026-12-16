@@ -322,19 +322,40 @@ type List struct{ app *App }
 
 // SetItems replaces the rows. The highlight stays on the same index where possible.
 func (l *List) SetItems(style Style, rows []Row) error {
-	var b strings.Builder
-	for i, r := range rows {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(clean(r.Text))
+	// One buffer of the exact size: a growing builder and a copy leave several large blocks behind, which
+	// fragment TinyGo's fixed heap when a long list is set again and again (out of memory with 3566 rows).
+	n := 0
+	for _, r := range rows {
+		n += len(r.Text) + 1
 		if style == Double {
-			b.WriteByte('\t')
-			b.WriteString(clean(r.Detail))
+			n += len(r.Detail) + 1
 		}
 	}
-	_, err := l.app.call(opItems, int(style), []byte(b.String()))
+	b := make([]byte, 0, n)
+	for i, r := range rows {
+		if i > 0 {
+			b = append(b, '\n')
+		}
+		b = appendClean(b, r.Text)
+		if style == Double {
+			b = append(b, '\t')
+			b = appendClean(b, r.Detail)
+		}
+	}
+	_, err := l.app.call(opItems, int(style), b)
 	return err
+}
+
+// appendClean appends s with tabs and line breaks as spaces (they separate rows and columns).
+func appendClean(b []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\t' || c == '\n' || c == '\r' {
+			c = ' '
+		}
+		b = append(b, c)
+	}
+	return b
 }
 
 // Current gives the highlighted row, -1 when the list is empty.
