@@ -16,6 +16,8 @@ unsigned gs_ticks_ms(void);                                /* symbian.Ticks */
 int gs_argc(void);
 const char *gs_argv(int i);
 void gs_data_range(unsigned long *start, unsigned long *end); /* this EXE's .data + .bss (native GC roots) */
+void *gs_heap_reserve(unsigned max);                     /* native: the Go heap region, nothing committed */
+int gs_heap_commit(unsigned size);                         /* native: its first size bytes committed and zero */
 
 int gosym_run(void);   /* in wasi.c or native.c: runs the Go program, returns its exit code */
 

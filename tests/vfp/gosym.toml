@@ -1,0 +1,7 @@
+# vfptest: floating point results and speed (README "Floating point"). Compare with GOSYM_FPU=soft; "vfptest soak 15"
+# twice at once checks that the kernel keeps each thread's VFP registers.
+name = "vfptest"
+uid3 = "0xe5800adf"
+compiler = "tinygo-native"
+console = false
+version = "1.0.0"

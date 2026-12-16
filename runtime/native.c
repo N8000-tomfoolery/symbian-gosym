@@ -257,16 +257,17 @@ long gosym_linux_syscall(long nr, long a0, long a1, long a2, long a3, long a4, l
   }
 }
 
-/* ---- heap: TinyGo maps one region (asking 1 GB and halving on failure) and grows inside it.
- * Symbian commits memory when it is allocated, so the region is capped at a quarter of heap_mb. ---- */
+/* ---- heap: TinyGo maps one region (asking 1 GB and halving on failure) and grows inside it. The region is only
+ * reserved here (a chunk with nothing committed, e32glue.cpp gs_heap_reserve); TinyGo commits up to its heap size
+ * before it uses it (gs_heap_commit, tinygo-patches.sh patch 9). The region is capped at a quarter of heap_mb, as
+ * when it was committed at once. ---- */
 extern int gs_heap_mb;   /* e32glue.cpp: GOSYM_HEAP_MB, or background_heap_mb in the background */
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off) {
   (void)addr; (void)prot; (void)flags; (void)fd; (void)off;
   if (len > ((size_t)gs_heap_mb << 20) / 4) return (void *)-1;
   {
-    void *p = malloc(len);
+    void *p = gs_heap_reserve((unsigned)len);
     if (!p) return (void *)-1;
-    memset(p, 0, len);
     log_range("heap", (unsigned long)p, (unsigned long)len);
     return p;
   }

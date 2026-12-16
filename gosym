@@ -116,6 +116,10 @@ load() {
   case $HTTP_MODE in system|go) ;; *) die "http must be system or go (got '$HTTP_MODE')";; esac
   GC_MODE=$(cfg gc precise)   # native: TinyGo's GC, precise (default) or conservative (README: "Memory")
   case $GC_MODE in conservative|precise) ;; *) die "gc must be conservative or precise (got '$GC_MODE')";; esac
+  # native: floating point on the ARM11's VFP (vfp, the default: ARMv6 code, VFP instructions, soft-float calling as
+  # Symbian's EABI) or in software (soft: ARMv5, as before 2026-12-16). GOSYM_FPU overrides it (comparisons).
+  FPU=${GOSYM_FPU:-$(cfg fpu vfp)}
+  case $FPU in vfp|soft) ;; *) die "fpu must be vfp or soft (got '$FPU')";; esac
   # Own Symbian C/C++ files of the project (paths relative to it; keep them out of the Go package directory, for
   # example in symbian/) and extra libraries. Headers next to a source file are copied too.
   XSRC=$(cfg sources "[]" | tr -d '[]",' | xargs); XLIBS=$(cfg libraries "[]" | tr -d '[]",' | xargs)
@@ -145,6 +149,7 @@ load() {
       [ -z "$XSRC$XLIBS" ] || die "kind = \"ldd\": sources and libraries are not supported yet"
       KHEAP_KB=$(cfg kheap_kb 2048); KGSTACK_KB=$(cfg kgstack_kb 16); KPRIORITY=$(cfg kpriority 12)
       HTTP_MODE=go   # no system HTTP in the kernel
+      FPU=soft       # kernel threads have no VFP context: kernel code must not touch the VFP
       [[ $KHEAP_KB =~ ^[0-9]+$ && $KGSTACK_KB =~ ^[0-9]+$ && $KPRIORITY =~ ^[0-9]+$ && $KPRIORITY -ge 1 && $KPRIORITY -le 31 ]] || die "kheap_kb, kgstack_kb must be numbers, kpriority 1..31";;
     *) die "kind must be exe, ldd or kext (got '$KIND')";;
   esac
@@ -239,7 +244,8 @@ tinygo_root() {   # tinygo_root TINYGO_STORE_PATH GO_STORE_PATH NETHTTP -> print
   local tg=$1 go=$2 variant=nethttp-$3 goroot root h
   goroot=$(PATH=$tg/bin:$go/bin:$PATH tinygo env GOROOT) || die "tinygo env GOROOT failed"
   h=$( (cat "$G/runtime/tinygo-patches.sh" "$G/runtime/tls-cache.go" "$G/runtime/udpsock_gosym.go" \
-        "$G/runtime/events_gosym.go" "$G/runtime/events_other.go"; echo "$variant") | sha256sum | cut -c1-8)
+        "$G/runtime/events_gosym.go" "$G/runtime/events_other.go" "$G/runtime/heap_gosym.go" "$G/runtime/heap_other.go"; \
+        echo "$variant") | sha256sum | cut -c1-8)
   root=${XDG_CACHE_HOME:-$HOME/.cache}/gosym/tinygoroot-$(basename "$tg")-$variant-$h
   if [ ! -f "$root/.complete" ]; then
     [ -e "$root" ] && chmod -R u+w "$root"   # cp -rs keeps the store's read-only directories
@@ -293,7 +299,8 @@ go_to_native() {
   # llc must be the LLVM major version TinyGo was built with (its IR goes through it).
   PATH=$tg/bin:$go/bin:$PATH tinygo version | grep -q 'LLVM version 20\.' \
     || die "TinyGo is not on LLVM 20: change llvmPackages_20 in gosym to match 'tinygo version'"
-  # armv5-unknown-linux-musleabi: soft float, the Symbian EABI. Own GC and cooperative goroutines (no threads).
+  # fpu = "soft": armv5-unknown-linux-musleabi, soft float; fpu = "vfp": armv6 with VFP instructions, soft-float
+  # calling (the Symbian EABI). Own GC and cooperative goroutines (no threads).
   # http = "system" and a program that uses net/http: build tag gosym_syshttp (go/symbian/http_native.go sets
   # http.DefaultTransport), runtime/httpglue.cpp with the HTTP framework's libraries (symdev_project), and Go's own
   # net/http (nethttp = "go"): TinyGo's reduced client ignores Transport and DefaultTransport (it dials itself) and
@@ -321,7 +328,8 @@ go_to_native() {
   local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
   local bi; bi=$(build_info_ldflags "$tg" "$go")
   local mpf; mpf=$(modpatch_goflags "$go") || exit 1
-  (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=5 GOFLAGS=$mpf \
+  local goarm=5; [ "$FPU" = vfp ] && goarm=6   # GOARM=6: ARMv6 with VFP (TinyGo: armv6-unknown-linux-musleabihf)
+  (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=$goarm GOFLAGS=$mpf \
     tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${tags[@]}" "${kflags[@]}" -gc="$GC_MODE" "${dbg[@]}" ${bi:+"$bi"} \
       -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
   # Go's syscall package makes raw Linux system calls ("svc #0"). On Symbian svc is a Symbian kernel call:
@@ -329,6 +337,20 @@ go_to_native() {
   sed -e 's/asm sideeffect "svc #0", "\([^"]*\)"/asm sideeffect "push {lr}\\0Abl gosym_linux_svc\\0Apop {lr}", "\1,~{cc},~{memory}"/' \
     "$n/new/app.ll" > "$n/app-sym.ll.new"
   ! grep -q '"svc #0"' "$n/app-sym.ll.new" || die "an svc #0 in an unknown form is left in the IR"
+  # fpu = "vfp": keep the VFP instructions, but pass floats in core registers (soft-float calling, "softfp"), as
+  # GCCE's code and the Symbian EABI do; TinyGo's GOARM=6 target is hard-float (musleabihf).
+  if [ "$FPU" = vfp ]; then
+    sed -i 's/^target triple = "armv6-unknown-linux-musleabihf"/target triple = "armv6-unknown-linux-musleabi"/' "$n/app-sym.ll.new"
+    grep -q '^target triple = "armv6-unknown-linux-musleabi"$' "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target triple in the IR"
+    # Go's min and max of float64: LLVM 20 cannot select llvm.minimum/maximum.f64 for ARM with VFP; gosym's own
+    # functions (runtime/vfp-fminmax.ll) instead.
+    if grep -q '@llvm\.\(minimum\|maximum\)\.f64(' "$n/app-sym.ll.new"; then
+      sed -i -e '/^declare /!s/@llvm\.minimum\.f64(/@gosym.fminimum(/g' -e '/^declare /!s/@llvm\.maximum\.f64(/@gosym.fmaximum(/g' \
+        "$n/app-sym.ll.new"
+      cat "$G/runtime/vfp-fminmax.ll" >> "$n/app-sym.ll.new"
+    fi
+    ! grep -q '@llvm\.\(minimum\|maximum\)\.v[0-9]*f64' "$n/app-sym.ll.new" || die "fpu = vfp: vector float64 min/max in the IR (LLVM 20 cannot compile it for VFP): use fpu = \"soft\""
+  fi
   # A kernel driver: main hidden, so that elf2e32 does not export it.
   if [ "$KERNEL" = true ]; then
     sed -i -E 's/^define (.*) @main\(/define hidden \1 @main(/' "$n/app-sym.ll.new"
@@ -340,7 +362,7 @@ go_to_native() {
     mv "$n/app-sym.ll.new" "$n/app-sym.ll"
     # Label names: TinyGo names some basic blocks after whole interface method sets (reflect-heavy code such as
     # protobuf makes names of several KB); llc refuses names longer than 1024 bytes by default.
-    "$llvm/bin/llc" -O2 -non-global-value-max-name-size=65536 -filetype=obj -relocation-model=static \
+    "$llvm/bin/llc" -O2 -float-abi=soft -non-global-value-max-name-size=65536 -filetype=obj -relocation-model=static \
       "$n/app-sym.ll" -o "$n/app.o"
     say "go -> ARM (tinygo-native): $(( $(stat -c %s "$n/app.o") / 1024 )) KB object, $(( $(now) - t )) s"
   fi
@@ -349,13 +371,11 @@ go_to_native() {
   if [ "$KERNEL" = true ]; then kernel_sources; return; fi
   # TinyGo's ARM assembly (goroutine switch, stack scan, longjmp) and the svc stub, assembled with GCCE.
   toolchain
-  ts=$tg/share/tinygo/src
+  ts=$tgroot/src   # the patched root: task_stack_arm.S matches its calleeSavedRegs (patch 10)
+  local aflags=(-march=armv5t); [ "$FPU" = vfp ] && aflags=(-march=armv6 -mfpu=vfp -mfloat-abi=softfp -DGOSYM_VFP)
   for s in "$ts/runtime/asm_arm.S" "$ts/internal/task/task_stack_arm.S" "$G/runtime/native_svc.S"; do
-    o=$n/$(basename "$s" .S).o
-    if [ ! -f "$o" ] || [ "$s" -nt "$o" ]; then
-      env -u LD_LIBRARY_PATH "${GCCE}gcc" -march=armv5t -marm -c \
-        -x assembler-with-cpp "$s" -o "$o" || die "assembling $s failed"
-    fi
+    env -u LD_LIBRARY_PATH "${GCCE}gcc" "${aflags[@]}" -marm -c -x assembler-with-cpp "$s" -o "$n/$(basename "$s" .S).o" \
+      || die "assembling $s failed"
   done
   put "$G/runtime/native.c" "$S/src/native.c"; put "$G/runtime/e32glue.cpp" "$S/src/e32glue.cpp"
   put "$G/runtime/net.cpp" "$S/src/net.cpp"; put "$G/runtime/symrt.cpp" "$S/src/symrt.cpp"
@@ -593,7 +613,7 @@ EOF
 # ---- kind = "ldd": a kernel driver (runtime/kernel/: kglue.cpp is the LDD and the kernel side of TinyGo's runtime;
 # build-ldd.sh links it in qembian's legacy container, the kernel SDK) ----
 kernel_sources() {
-  local ts=$(nixpath tinygo)/share/tinygo/src n=$B/native
+  local ts=$tgroot/src n=$B/native   # the patched root (patch 10: task_stack_arm.S); soft-float frame
   put "$ts/runtime/asm_arm.S" "$n/asm_arm.S"; put "$ts/internal/task/task_stack_arm.S" "$n/task_stack_arm.S"
   put "$G/runtime/native_svc.S" "$n/native_svc.S"
   chmod u+w "$n"/*.S

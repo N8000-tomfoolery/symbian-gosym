@@ -96,12 +96,13 @@ uid3 = "0xebaf4cb8"       # unprotected range 0xE0000000..0xEFFFFFFF, unique per
 compiler = "tinygo"       # tinygo, go or tinygo-native
 capabilities = []         # user capabilities only, e.g. ["NetworkServices"]
 console = true            # text console window on the phone
-heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap)
+heap_mb = 64              # maximum heap (wasm: the linear memory lives in it; native: a quarter is the Go heap's limit)
 background_heap_mb = 64   # ui = true: heap_mb of the app's background process (ui.StartBackgroundProcess); default heap_mb
 iap = 0                   # native networking: access point id; 0 = the phone asks at the first network use
 nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (Go's own: HTTP/2; section "HTTP/2")
 http = "system"           # native: net/http's default transport: system (the phone's HTTP stack) or go (section "System HTTP")
 gc = "precise"            # native: TinyGo's GC, precise (default) or conservative (section "Memory")
+fpu = "vfp"               # native: floating point on the VFP (default) or soft (section "Floating point")
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
@@ -383,8 +384,14 @@ the phone's HTTP framework (section "System HTTP").
 
 ## Memory (native backend)
 
-- The Go heap is one region that TinyGo maps at start: the largest power of two at or below `heap_mb`/4 (Symbian
-  commits it at once). `heap_mb = 64` and `96` give 16 MB, `128` gives 32 MB. The 5800 has 128 MB RAM in total.
+- The Go heap is one region that TinyGo maps at start: the largest power of two at or below `heap_mb`/4. `heap_mb = 64`
+  and `96` give 16 MB, `128` gives 32 MB. The 5800 has 128 MB RAM in total. Since 2026-12-16 the region is only
+  reserved (a chunk with nothing committed); TinyGo's heap starts at 128 KB inside it and grows by about a third at
+  a time, and gosym commits RAM up to the new size first (patch 9 of `runtime/tinygo-patches.sh`, `gs_heap_commit`
+  in `runtime/e32glue.cpp`). Before, all of the region was committed at start. TinyGo never gives heap back: the
+  peak stays committed until the program ends. Measured in qembian (both kernels), as the free RAM that another
+  program sees: a small running program 16.8 MB before, 0.45 MB now; a program that allocates 12 MB takes RAM as it
+  grows, up to the 16 MB region.
 - `gc = "precise"` in `gosym.toml` (the default since 2026-12-15; `"conservative"` is still there): TinyGo's precise
   GC knows which words of a heap object are pointers. On 32 bits this matters: with the conservative GC every word that looks like an address in
   the heap counts as a pointer, and random data (TLS records, QUIC packets, the P-256 table in `.data`) hits a
@@ -457,10 +464,15 @@ runner). Run it before a push.
 | `host` | the wasm backend end to end on the PC: `examples/gowasm` through wasm2c and gcc, run |
 | `gcstack` | `tests/gcstack`: an HTTP/3 client and server in one process, 32-bit ARM under qemu-arm, 6 QUIC connections; fails when the heap grows more than 512 KB (patch 6). Without patch 6 it grows 1158 KB, with it 1 KB |
 
+On the phone, by hand: `tests/vfp` (floating point results against `GOSYM_FPU=soft`, `vfptest soak SECONDS` for two at
+once) and `tests/heap` (free RAM and Go heap while it allocates; sections "Floating point" and "Memory"). The
+`compile` suite builds both.
+
 Tests of your own projects: `gosym test DIR` and `gosym test DIR --arm`. Both test the Go side: gosym's packages use
 their desktop stand-ins, so Symbian calls return KErrNotSupported (-5). `--arm` adds what differs from Go on the
 PC: TinyGo's runtime and standard library with gosym's patches (GC, goroutines), and 32 bits. The test binaries are
-built without the `gosym_native` tag and with GOARM=6 (the 5800's ARM11; phone builds use ARMv5). What needs the
+built without the `gosym_native` tag and with GOARM=6 (the 5800's ARM11, hard-float; phone builds use ARMv6 with soft-float
+calling, or ARMv5 with `fpu = "soft"`). What needs the
 phone (properties, IPC, sockets, the UI) runs with `--phone`:
 
 - `gosym test DIR --phone [--session S] [-- -test.v -test.run=Name]`: the tests of the one package in DIR become a
@@ -490,7 +502,8 @@ A warm run takes about 5 minutes. Not covered (needs the SDK, GCCE or qembian wi
 
 ## Speed
 
-Benchmark (sha256 of 32 MB, 1 M map updates, sort of 1 M ints, explicit GC), ms, in qembian. QEMU's TCG is not the
+Benchmark (sha256 of 32 MB, 1 M map updates, sort of 1 M ints, explicit GC), ms, in qembian. Measured before `fpu = "vfp"` (soft float;
+none of these is float code). QEMU's TCG is not the
 real CPU; it exaggerates memory-heavy code, so use the ratios with care. On x86 the wasm route was 1.5 to 2.5x
 slower than native TinyGo.
 
@@ -506,6 +519,35 @@ wasm numbers are after the aligned-access fix in `runtime/symbian-wasm.h` (befor
 go wasm sha256 34856 ms and sort 7554 ms;
 every wasm memory access was a call to Open C's `memcpy`). TinyGo on wasm has a very slow GC and sort here;
 the full Go runtime on wasm does not (79 ms GC), so that part is specific to TinyGo's wasm runtime (not analysed).
+
+## Floating point (native backend)
+
+The 5800's ARM1136JF-S has a VFP floating point unit (VFPv2). With `fpu = "vfp"` (the default since 2026-12-16)
+gosym builds programs for ARMv6 with VFP instructions; `fpu = "soft"` builds them for ARMv5 with floating point in
+software, as before. `GOSYM_FPU=soft` (environment) overrides `gosym.toml`, for comparisons.
+
+- Calling convention: floats are still passed in core registers ("softfp", Symbian's EABI and GCCE's code). TinyGo's
+  `GOARM=6` target is hard-float (`musleabihf`); gosym changes the IR's target triple to `musleabi` and runs `llc`
+  with `-float-abi=soft`. C and C++ code of the program (`sources`) stays as GCCE builds it.
+- Goroutines: TinyGo's ARM goroutine switch saves r4-r11 only. Patch 10 (`runtime/tinygo-patches.sh`) also saves the
+  callee-saved VFP registers d8-d15; the first frame of a goroutine has room for them in every build.
+- Kernel drivers (`kind = "ldd"`, `"kext"`) are always `soft`: kernel threads have no VFP context.
+- LLVM 20 cannot compile `llvm.minimum.f64` and `llvm.maximum.f64` (Go's `min` and `max` of float64) for ARM with
+  VFP ("Cannot select: setcc"). gosym replaces these calls with its own functions (`runtime/vfp-fminmax.ll`, the same
+  results: NaN propagates, `min(-0, +0)` is -0). Vector forms stop the build with a message (`fpu = "soft"` then).
+
+Verified (2026-12-16, qembian, 5800 v60.0.003, on qembian's kernel and on Nokia's own 9.4 kernel): a test program
+with float arithmetic, `math` functions, conversions, `strconv`, NaN and infinities, `min`/`max` with NaN and -0,
+float values live across goroutine switches and across `recover`: the same results as `fpu = "soft"` to the last bit.
+Two VFP programs at the same time (15 s, each comparing every result): no wrong result, so the kernel keeps each
+thread's VFP registers. gosym's `phone` and `arm` test suites pass. Speed in QEMU (TCG; not the real CPU):
+
+| | soft | vfp |
+|---|---|---|
+| float64 loop (mul, add, sqrt, float32 conversion), 300k | 85 ms | 8 ms |
+| `math.Sin` * `math.Log`, 100k | 300 ms | 150 ms |
+| float32 64x64 matrix multiply | 15 ms | 2 ms |
+| integer loop (no change expected) | 4 ms | 4 ms |
 
 ## Debugging (native backend, qembian)
 
@@ -1048,7 +1090,8 @@ right after first boot stopped after the first report line (cause not known); go
 | `go/symbian/internal/sys/` | The one cgo package over `symrt.cpp` (and its weak stand-ins); `property`, `ipc`, `metrics` are pure Go on it |
 | `runtime/tls-cache.go` | Native backend: replaces `crypto/tls/cache.go` in the private TinyGo root (Go's real `crypto/tls`) |
 | `runtime/modpatches/` | Native backend: patches to third-party Go modules for TinyGo (grpc-go, protobuf-go), applied at build time |
-| `runtime/tinygo-patches.sh` | Native backend: the changes to TinyGo in the private root: Go's real `crypto/tls`, the list of all goroutines (`internal/task.allTasks`) |
+| `runtime/tinygo-patches.sh` | Native backend: the changes to TinyGo in the private root: Go's real `crypto/tls`, the list of all goroutines (`internal/task.allTasks`), the Go heap committed on demand (`runtime/heap_gosym.go`), d8-d15 in the goroutine switch (section "Floating point") |
+| `runtime/vfp-fminmax.ll` | `fpu = "vfp"`: Go's `min` and `max` of float64, which LLVM 20 cannot compile for VFP (section "Floating point") |
 | `gdb/gosym.py` | gdb extension: `info goroutines`, `goroutine N bt`, `go-global`, Go value printers (loaded by `gosym debug`) |
 | `runtime/alloca.h` | Open C has no `alloca.h` |
 | `runtime/ld-bigtext.sh` | `ld` wrapper: `.data` at 0x1000000 instead of 0x400000 (full Go has ~8 MB of code); adds `GOSYM_EXTRA_OBJS` and `GOSYM_LDFLAGS` |

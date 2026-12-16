@@ -112,6 +112,31 @@ extern "C" void gs_log(const unsigned char* p, unsigned n) {
   delete w;
 }
 
+// ---- the Go heap (native backend): reserved at start, committed as TinyGo grows it (tinygo-patches.sh patch 9) ----
+// A local chunk of the region's size with nothing committed; gs_heap_commit commits from its bottom. Symbian fills
+// new pages with its clear byte (0x03, KChunkClearByteDefault), and TinyGo expects zero: the new part is cleared.
+static RChunk gGoHeap;
+static TUint8* gGoBase = NULL;
+static TInt gGoCommitted = 0;
+extern "C" void* gs_heap_reserve(unsigned aMax) {
+  if (gGoBase || gGoHeap.CreateLocal(0, (TInt)aMax) != KErrNone) return NULL;
+  gGoBase = gGoHeap.Base();
+  return gGoBase;
+}
+extern "C" int gs_heap_commit(unsigned aSize) {
+  if (!gGoBase || aSize > (unsigned)gGoHeap.MaxSize()) return KErrArgument;
+  if ((TInt)aSize <= gGoCommitted) return KErrNone;
+  TInt r = gGoHeap.Adjust((TInt)aSize);
+  if (r != KErrNone) {
+    RDebug::Printf("gosym: Go heap %d KB -> %u KB: %d", gGoCommitted / 1024, aSize / 1024, r);
+    return r;
+  }
+  TInt size = gGoHeap.Size();   // whole pages
+  memset(gGoBase + gGoCommitted, 0, size - gGoCommitted);
+  gGoCommitted = size;
+  return KErrNone;
+}
+
 // ---- time ----
 extern "C" unsigned long long gs_realtime_ns(void) {
   TTime now; now.UniversalTime();

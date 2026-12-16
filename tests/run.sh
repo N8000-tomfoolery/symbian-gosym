@@ -24,7 +24,7 @@ nixpath() {   # store path of a nixpkgs package, built on first use (as in the g
   echo "$p"
 }
 GO=$(nixpath go)/bin/go || exit 1
-PROJECTS=$(ls -d examples/*/ examples/*/client/ tools/*/ tools/*/driver/ tools/godbg/testprog/ tools/gocrash/testcrash/ 2>/dev/null | sed 's|/$||')
+PROJECTS=$(ls -d examples/*/ examples/*/client/ tools/*/ tools/*/driver/ tools/godbg/testprog/ tools/gocrash/testcrash/ tests/vfp/ tests/heap/ 2>/dev/null | sed 's|/$||')
 
 lint() {
   local sc f bad=0

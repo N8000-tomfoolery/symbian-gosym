@@ -421,7 +421,13 @@ static void SleepNs(TUint64 ns)
 	NKern::Sleep((TUint32)t);
 	}
 
-// The heap: TinyGo asks for 1 GB and halves until it gets a region; one block from the kernel heap, zeroed.
+// The heap: TinyGo asks for 1 GB and halves until it gets a region; one block from the kernel heap, zeroed. All of it
+// is there at once, so the commit hook of tinygo-patches.sh patch 9 (on demand in user programs) has nothing to do.
+int gs_heap_commit(unsigned)
+	{
+	return KErrNone;
+	}
+
 void* mmap(void*, unsigned len, int, int, int, long long)
 	{
 	if (len > (unsigned)GOSYM_KHEAP_KB * 1024)

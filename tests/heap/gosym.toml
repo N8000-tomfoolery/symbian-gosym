@@ -1,0 +1,8 @@
+# heaptest: free RAM and Go heap size while a program allocates (README "Memory"). "heaptest 0 20" stays 20 s and
+# shows what other programs started meanwhile cost.
+name = "heaptest"
+uid3 = "0xe5800add"
+compiler = "tinygo-native"
+console = false
+sources = ["symbian/free.cpp"]
+version = "1.0.0"

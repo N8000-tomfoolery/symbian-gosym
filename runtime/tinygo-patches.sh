@@ -135,3 +135,31 @@ perl -0pi -e 's{\n\ttRunner\(&sub, f\)\n\treturn !sub\.failed\n}{\n\tdone := mak
 [ "$(grep -c 'runtime.Goexit() // gosym' "$f")" = 2 ] || fail "testing.go: FailNow/SkipNow not patched"
 grep -q 'report also when it ends with runtime.Goexit' "$f" || fail "testing.go: tRunner not patched"
 grep -q 'its own goroutine, so that FailNow' "$f" || fail "testing.go: Run not patched"
+
+# 9. The Go heap committed on demand (README "Memory"). TinyGo maps its heap region at start and touches it only up to
+#    heapEnd, but on Symbian mapped memory is committed memory: gosym's mmap committed the whole region (16 MB with
+#    heap_mb = 64) for every program. Now mmap only reserves it (runtime/native.c, e32glue.cpp gs_heap_reserve), and
+#    allocateHeap and growHeap commit up to the new heap size first (runtime/heap_gosym.go); a failed commit is a
+#    failed growHeap (TinyGo then collects or reports out of memory).
+cp "$rt/heap_gosym.go" "$src/runtime/heap_gosym.go"
+cp "$rt/heap_other.go" "$src/runtime/heap_other.go"
+f=$src/runtime/runtime_unix.go
+own "$f"
+perl -0pi -e 's{(\t\theapStart = uintptr\(addr\)\n\t\theapEnd = heapStart \+ heapSize\n)}{$1\t\tif !gosymHeapCommit(heapSize) { // gosym: the region is only reserved\n\t\t\truntimePanic("cannot commit heap memory")\n\t\t}\n}' "$f"
+perl -0pi -e 's{(\tsetHeapEnd\(heapStart \+ heapSize\)\n\treturn true\n)}{\tif !gosymHeapCommit(heapSize) { // gosym: commit the new part first\n\t\theapSize = heapEnd - heapStart\n\t\treturn false\n\t}\n$1}' "$f"
+grep -q 'runtimePanic("cannot commit heap memory")' "$f" || fail "runtime_unix.go: allocateHeap not patched"
+grep -q 'gosym: commit the new part first' "$f" || fail "runtime_unix.go: growHeap not patched"
+
+# 10. The 5800's VFP (README "Floating point"). gosym builds programs for ARMv6 with VFP (fpu = "vfp"); the goroutine
+#     switch must then keep the callee-saved VFP registers d8-d15, which TinyGo's ARM switch does not save. The first
+#     frame of a goroutine (calleeSavedRegs) gets 16 words for them in every build, so that the struct and the
+#     assembly always agree: VFP builds (GOSYM_VFP from gosym, or __ARM_FP from TinyGo's own GOARM=6 builds) push and
+#     pop d8-d15, soft-float builds (kernel drivers, which must not touch the VFP) only move sp.
+f=$src/internal/task/task_stack_arm.go
+own "$f"
+perl -0pi -e 's|type calleeSavedRegs struct \{\n|type calleeSavedRegs struct {\n\td [16]uintptr // gosym: d8-d15 (VFP builds; unused space in soft-float builds)\n\n|' "$f"
+grep -q 'd \[16\]uintptr // gosym' "$f" || fail "task_stack_arm.go: calleeSavedRegs not patched"
+f=$src/internal/task/task_stack_arm.S
+own "$f"
+perl -0pi -e 's{(\n\s*)push \{r4-r11, lr\}\n}{$1push {r4-r11, lr}\n#if defined(GOSYM_VFP) || defined(__ARM_FP)\n    .fpu vfp\n    vpush {d8-d15} // gosym: callee-saved VFP registers\n#else\n    sub sp, sp, #64 // gosym: the same frame without VFP\n#endif\n}; s{(\n\s*)pop \{r4-r11, pc\}}{\n#if defined(GOSYM_VFP) || defined(__ARM_FP)\n    vpop {d8-d15}\n#else\n    add sp, sp, #64\n#endif$1pop {r4-r11, pc}}' "$f"
+[ "$(grep -c 'GOSYM_VFP' "$f")" = 2 ] || fail "task_stack_arm.S: tinygo_swapTask not patched"
