@@ -344,10 +344,15 @@ go_to_native() {
   # LDREXD/STREXD for 64-bit atomics on any ARMv6, but they came with ARMv6K and the ARM1136 has none (undefined
   # instruction, found 2026-12-16 in net/http). On ARMv5TE atomics are calls to native.c's __sync_* functions.
   if [ "$FPU" = vfp ]; then
-    sed -i -e 's/^target triple = "armv6-unknown-linux-musleabihf"/target triple = "armv5te-unknown-linux-musleabi"/' \
-      -e 's/"target-features"="+armv6,/"target-features"="+armv5te,/g' "$n/app-sym.ll.new"
-    grep -q '^target triple = "armv5te-unknown-linux-musleabi"$' "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target triple in the IR"
-    ! grep -q '"target-features"="+armv6' "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target features in the IR"
+    # GOSYM_ARCH=armv6 (experiment; needs GOSYM_LOWER_ATOMIC=1): the ARMv6 integer instructions. GOSYM_TUNE=CPU: LLVM's
+    # target-cpu (instruction scheduling), e.g. arm1136jf-s.
+    local arch=${GOSYM_ARCH:-armv5te}
+    case $arch in armv5te|armv6) ;; *) die "GOSYM_ARCH must be armv5te or armv6";; esac
+    sed -i -e "s/^target triple = \"armv6-unknown-linux-musleabihf\"/target triple = \"$arch-unknown-linux-musleabi\"/" \
+      -e "s/\"target-features\"=\"+armv6,/\"target-features\"=\"+$arch,/g" "$n/app-sym.ll.new"
+    grep -q "^target triple = \"$arch-unknown-linux-musleabi\"\$" "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target triple in the IR"
+    [ "$arch" = armv6 ] || ! grep -q '"target-features"="+armv6' "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target features in the IR"
+    [ -z "${GOSYM_TUNE:-}" ] || sed -i "s/\"target-cpu\"=\"generic\"/\"target-cpu\"=\"$GOSYM_TUNE\"/g" "$n/app-sym.ll.new"
     # Go's min and max of float64: LLVM 20 cannot select llvm.minimum/maximum.f64 for ARM with VFP; gosym's own
     # functions (runtime/vfp-fminmax.ll) instead.
     if grep -q '@llvm\.\(minimum\|maximum\)\.f64(' "$n/app-sym.ll.new"; then
@@ -356,6 +361,13 @@ go_to_native() {
       cat "$G/runtime/vfp-fminmax.ll" >> "$n/app-sym.ll.new"
     fi
     ! grep -q '@llvm\.\(minimum\|maximum\)\.v[0-9]*f64' "$n/app-sym.ll.new" || die "fpu = vfp: vector float64 min/max in the IR (LLVM 20 cannot compile it for VFP): use fpu = \"soft\""
+  fi
+  # GOSYM_LOWER_ATOMIC=1 (experiment): atomics as plain operations (LLVM's lower-atomic). The Go code of a gosym program
+  # runs on one thread, so this is what native.c's __sync_* functions do, without the calls; on ARMv6 it also keeps
+  # LDREXD/STREXD (ARMv6K, not in the ARM1136) out.
+  if [ "${GOSYM_LOWER_ATOMIC:-0}" = 1 ] && [ "$KERNEL" != true ]; then
+    "$llvm/bin/opt" -passes=lower-atomic "$n/app-sym.ll.new" -S -o "$n/app-sym.ll.la" || die "opt lower-atomic failed"
+    mv "$n/app-sym.ll.la" "$n/app-sym.ll.new"
   fi
   # A kernel driver: main hidden, so that elf2e32 does not export it.
   if [ "$KERNEL" = true ]; then
@@ -370,6 +382,9 @@ go_to_native() {
     # protobuf makes names of several KB); llc refuses names longer than 1024 bytes by default.
     "$llvm/bin/llc" -O2 -float-abi=soft -non-global-value-max-name-size=65536 -filetype=obj -relocation-model=static \
       "$n/app-sym.ll" -o "$n/app.o"
+    # the ARM1136 has no LDREXD/STREXD (ARMv6K): an object with them crashes on the phone
+    ! "$llvm/bin/llvm-objdump" -d "$n/app.o" | grep -q -E '\s(ldrexd|strexd)\s' \
+      || die "the object has LDREXD/STREXD (64-bit atomics on ARMv6): the ARM1136 lacks them; GOSYM_LOWER_ATOMIC=1"
     say "go -> ARM (tinygo-native): $(( $(stat -c %s "$n/app.o") / 1024 )) KB object, $(( $(now) - t )) s"
   fi
   rm -rf "$n/new" "$n/app-sym.ll.new"

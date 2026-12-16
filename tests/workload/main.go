@@ -1,7 +1,7 @@
 // workload: timings of TLS and its crypto primitives, JSON and an HTTP request over in-process pipes, and the
 // deepest goroutine stack use after each part (gosym README "Goroutine stacks" and "TLS speed").
 //
-//	workload [prim|tls|json|http|all]...     default all
+//	workload [-count] [prim|tls|json|http|all]...     default all; -count: fixed runs (instruction counts)
 package main
 
 import (
@@ -37,12 +37,15 @@ import (
 //go:embed testkey-rsa2048.pem
 var rsaPEM []byte
 
-// timeIt runs f until 3 s or n runs have passed and prints the time per run.
+// fixed: -count, every item runs exactly its n times (for instruction counts: the same work in every build).
+var fixed bool
+
+// timeIt runs f until 3 s or n runs have passed (with -count: exactly n runs) and prints the time per run.
 func timeIt(name string, n int, f func()) {
 	f() // warm up (lazy tables)
 	t0 := time.Now()
 	runs := 0
-	for runs < n && time.Since(t0) < 3*time.Second {
+	for runs < n && (fixed || time.Since(t0) < 3*time.Second) {
 		f()
 		runs++
 	}
@@ -235,6 +238,9 @@ func httpBench() {
 
 func main() {
 	parts := os.Args[1:]
+	if len(parts) > 0 && parts[0] == "-count" {
+		fixed, parts = true, parts[1:]
+	}
 	if len(parts) == 0 || parts[0] == "all" {
 		parts = []string{"prim", "tls", "json", "http"}
 	}

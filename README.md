@@ -1231,6 +1231,7 @@ the whole idle phone on qembian's kernel: 99.3% in the kernel's Null thread. No 
 | `tools/gocrash/` | crash reports (section "gocrash"): the program, its driver (`driver/`), a program that crashes (`testcrash/`) |
 | `tools/gotrace/` | BTrace capture and analysis in the kernel (section "gotrace"): the program and its driver (`driver/`) |
 | `tools/goprof/` | a sampling profiler (section "goprof"): the program, its driver (`driver/`), the PC report (`report/`) |
+| `tools/insncount/` | executed instructions per function in qembian: a QEMU plugin and the report (`tools/insncount/README.md`) |
 | `go/symbian/` | The Go package |
 | `template/` | Files for `gosym new` |
 
