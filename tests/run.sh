@@ -43,6 +43,10 @@ unit() {
   local d bad=0
   (cd go/symbian && "$GO" vet ./... && "$GO" test ./...) || bad=1
   (cd go/symbian && GOOS=wasip1 GOARCH=wasm "$GO" vet ./...) || { echo "go vet failed for wasip1 (the wasm backends)"; bad=1; }
+  # host tools of the projects (PC programs with their own module): vet and test
+  for d in tools/*/report; do
+    (cd "$d" && "$GO" vet ./... && "$GO" test ./...) || { echo "go vet or test failed in $d"; bad=1; }
+  done
   for d in $PROJECTS tests/gcstack; do
     # -composites=false: small value types such as ui.Row{"title", "detail"} are fine unkeyed in programs
     (cd "$d" && "$GO" vet -composites=false ./...) || { echo "go vet failed in $d"; bad=1; }

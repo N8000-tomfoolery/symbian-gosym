@@ -120,3 +120,8 @@ func traceStart(mask uint32, words int) int         { return KErrNotSupported }
 func traceRead(buf []uint32) int                    { return 0 }
 func traceStop()                                    {}
 func traceStatus() (uint32, uint32, uint32, uint32) { return 0, 0, 0, 0 }
+
+func profStart(period, samples int) int    { return KErrNotSupported }
+func profRead(buf []uint32) int            { return 0 }
+func profStop()                            {}
+func profStatus() (uint32, uint32, uint32) { return 0, 0, 0 }

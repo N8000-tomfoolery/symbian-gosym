@@ -1,0 +1,9 @@
+# goprof: a sampling profiler for the whole phone (goprof.ldd, driver/); writes a profile for the PC report
+# (report/). README.md.
+name = "goprof"
+uid3 = "0xe5800ae2"
+compiler = "tinygo-native"
+capabilities = ["ReadDeviceData"]
+console = false             # output to the debug log (as gotrace)
+sources = ["symbian/run.cpp"]
+version = "1.0.0"

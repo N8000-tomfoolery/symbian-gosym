@@ -39,3 +39,7 @@ W int gk_trace_start(unsigned int mask, int words) { (void)mask; (void)words; re
 W int gk_trace_read(unsigned int *dst, int max) { (void)dst; (void)max; return 0; }
 W void gk_trace_stop(void) {}
 W void gk_trace_status(unsigned int *records, unsigned int *dropped, unsigned int *queued, unsigned int *hz) { *records = 0; *dropped = 0; *queued = 0; *hz = 0; }
+W int gk_prof_start(int period, int samples) { (void)period; (void)samples; return -5; }
+W int gk_prof_read(unsigned int *dst, int max) { (void)dst; (void)max; return 0; }
+W void gk_prof_stop(void) {}
+W void gk_prof_status(unsigned int *taken, unsigned int *dropped, unsigned int *tick) { *taken = 0; *dropped = 0; *tick = 0; }

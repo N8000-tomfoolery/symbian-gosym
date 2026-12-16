@@ -1,0 +1,8 @@
+# goprof.ldd: the kernel side of goprof (../): timer samples of the interrupted pc and thread (gosym/symbian/kernel
+# Profile*), with thread names and code segments from BTrace. Needs ReadDeviceData. README.md in ../.
+name = "goprof"
+uid3 = "0xe5800ae1"
+kind = "ldd"
+compiler = "tinygo-native"
+kheap_kb = 4096
+version = "1.0.0"

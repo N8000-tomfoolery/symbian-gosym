@@ -27,6 +27,10 @@ int gk_dbg_unbreak(unsigned int addr);
 int gk_crash_watch(int on);
 int gk_crash_next(void *out, int max, unsigned int *lost);
 int gk_trace_start(unsigned int mask, int words);
+int gk_prof_start(int period, int samples);
+int gk_prof_read(unsigned int *dst, int max);
+void gk_prof_stop(void);
+void gk_prof_status(unsigned int *taken, unsigned int *dropped, unsigned int *tick);
 int gk_trace_read(unsigned int *dst, int max);
 void gk_trace_stop(void);
 void gk_trace_status(unsigned int *records, unsigned int *dropped, unsigned int *queued, unsigned int *hz);
@@ -238,4 +242,21 @@ func traceStatus() (uint32, uint32, uint32, uint32) {
 	var r, d, q, hz C.uint
 	C.gk_trace_status(&r, &d, &q, &hz)
 	return uint32(r), uint32(d), uint32(q), uint32(hz)
+}
+
+func profStart(period, samples int) int { return int(C.gk_prof_start(C.int(period), C.int(samples))) }
+
+func profRead(buf []uint32) int {
+	if len(buf) < 3 {
+		return 0
+	}
+	return int(C.gk_prof_read((*C.uint)(unsafe.Pointer(&buf[0])), C.int(len(buf))))
+}
+
+func profStop() { C.gk_prof_stop() }
+
+func profStatus() (uint32, uint32, uint32) {
+	var t, d, tick C.uint
+	C.gk_prof_status(&t, &d, &tick)
+	return uint32(t), uint32(d), uint32(tick)
 }

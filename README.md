@@ -60,7 +60,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`). `examples/gobootlog` (a Go kernel extension that records the boot). Tools: `tools/godbg` (gdb on the phone, section "godbg"), `tools/gocrash` (crash reports, section "gocrash"), `tools/gotrace` (BTrace analysed in the kernel, section "gotrace").
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`). `examples/gobootlog` (a Go kernel extension that records the boot). Tools: `tools/godbg` (gdb on the phone, section "godbg"), `tools/gocrash` (crash reports, section "gocrash"), `tools/gotrace` (BTrace analysed in the kernel, section "gotrace"), `tools/goprof` (a sampling profiler, section "goprof").
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -896,6 +896,7 @@ The Go side, package `gosym/symbian/kernel`:
 | `DebugAttach`, `PollDebugStop`/`WaitDebugStop`, `DebugStop.SetRegs`/`.Resume`, `DebugRead`/`DebugWrite`, `DebugBreak`/`DebugUnbreak`, `DebugDetach` | A run-mode debugger for one process: an exception of one of its threads (a breakpoint is an undefined instruction) parks the thread in the kernel event handler; Go reads and changes its registers and resumes it. Breakpoints through the kernel's code modifier (`DebugSupport::ModifyCode`, global only). Used by `tools/godbg` |
 | `WatchCrashes(on)`, `PollCrash`/`NextCrash` | Exceptions of user threads in any process (except one under `DebugAttach`): for each, the thread's full name, exception type, fault address and status, registers, the code segment around the pc, 16 code bytes and 64 stack words, taken in the faulting thread before the kernel panics it (KERN-EXEC 3 as usual). A ring of 8 in the kernel; `Crash.Bytes`/`ParseCrash` pass one to a client. Used by `tools/gocrash` |
 | `TraceStart(categories, ringWords)`, `TraceRead(buf)`, `TraceStop()`, `TraceStatus()`, `ParseTrace(words, f)` | BTrace capture: a C handler in front of the kernel's BTrace handler (it runs in any context, also interrupts and the scheduler) puts the records of the chosen categories with a fast-counter timestamp into a ring of words; Go drains the ring on a timer and parses the records. Used by `tools/gotrace` |
+| `ProfileStart(period, ringSamples)`, `ProfileRead(buf)`, `ProfileStop()`, `ProfileStatus()`, `ParseSamples(words, f)` | A sampling profiler: a nanokernel timer callback (interrupt context) records the interrupted pc, cpsr and thread every period ticks into a ring; Go drains it. Names: `TraceStart` with `TraceThreadIdentification` and `TraceCodeSegs`. Used by `tools/goprof` |
 | `Log(msg)` | `Kern::Printf` (the serial log in qembian) |
 | `Ticks()`, `TickPeriod()`, `FreeRAM()`, `Wakeups()` | Kernel tick count, tick length, free RAM, kernel waits |
 
@@ -920,7 +921,7 @@ Rules for driver code:
 - An endless loop without a blocking call holds the CPU at `kpriority`: threads below it stop.
 - New glue code: only kernel exports that Nokia's 9.4 `ekern.exe` (5800 v60.0.003) also has. The check: the
   driver's imports (`elf2e32 --dump=i`) by ordinal against the export table of Nokia's `ekern.exe` (symbian-5800
-  project: `scripts/ekern-import-check.py`; gokern 89 of 89, gobootlog 90 of 90, gocrash 100 of 100, gotrace 107 of 107 present). No `__e32_atomic_*`
+  project: `scripts/ekern-import-check.py`; gokern 89 of 89, gobootlog 90 of 90, gocrash 100 of 100, gotrace 107 of 107, goprof 111 of 111 present). No `__e32_atomic_*`
   (Symbian^3 only), also not through inline functions such as `DObject::Open()`; read kernel objects only through
   exported functions (`DObject::FullName`), not through fields (their offsets differ between 9.4 and Symbian^3); and
   any call that can take an exception through `OnSys`.
@@ -1056,6 +1057,35 @@ Verified (2026-12-16, qembian, 5800 v60.0.003, 10 s of categories 3 and 4 while 
 So Nokia's 9.4 kernel has BTrace with categories 3 and 4 compiled in. With `console = true`, one run on Nokia's kernel
 right after first boot stopped after the first report line (cause not known); gotrace writes to the debug log only.
 
+## goprof: a sampling profiler
+
+`tools/goprof` shows where the phone's CPU time goes, down to Go functions: the driver (`tools/goprof/driver`,
+`goprof.ldd`) samples the interrupted pc and thread every nanokernel tick (1 ms), the program writes a profile, and
+`goprof-report` on the PC names the functions from the program's ELF.
+
+```
+gosym build tools/goprof/driver; gosym build tools/goprof          # goprof.ldd and goprof.exe (ReadDeviceData)
+goprof [-t SECONDS] [-p TICKS] [-o FILE] [PROGRAM [ARGS...]]       # on the phone; default E:\goprof\prof-N.txt
+cd tools/goprof/report && go run . -elf ../../../PROJECT/build/gosym/sym/build/NAME.elf [-thread gosym] PROFILE
+```
+
+- Without PROGRAM goprof samples the whole phone for SECONDS (default 10); with PROGRAM it starts it and samples
+  until it ends (at most SECONDS, default 60). On the phone it prints the samples per code segment and per thread.
+- Method (as Symbian's own sampler, `kerneltest/e32utils/profiler`): an `NTimer` with an interrupt callback; the
+  variant's IRQ entry has pushed r0-r3, r12 and the interrupted pc on the IRQ stack, so the pc is the word below the
+  IRQ stack's top (read once, in IRQ mode, at the start), and `spsr` is the interrupted cpsr. Thread, process and
+  code segment names come from BTrace categories 3 and 9 (`Prime` gives the current state), so no kernel structure
+  is read by field. `NTimer`'s layout is the same in Nokia's 9.4 `ekern.exe` (its `OneShot`, checked 2026-12-16).
+- `goprof-report`: a pc in a code segment whose file matches an ELF given with `-elf` (by base name) is named by the
+  ELF's symbols (gosym builds: `build/gosym/sym/build/NAME.elf`); other code is shown as file + offset (`-bucket`).
+  ROM code has no symbols here.
+- Limits: a flat profile (no call stacks); samples during an IDFC count for the thread it interrupted; 1 kHz at most.
+  In QEMU the time per function is QEMU's, not the ARM11's; which functions are hot still shows.
+
+Verified (2026-12-16, qembian, 5800 v60.0.003, qembian's kernel and Nokia's own 9.4 kernel): `goprof vfptest soak
+6`: 6103 / 6110 samples, none dropped, all in known code; `main.work (vfpprof.exe)` 96.8% / 93.1% (the soak loop);
+the whole idle phone on qembian's kernel: 99.3% in the kernel's Null thread. No kernel fault.
+
 ## Limits
 
 - The worker thread has 80 KB of stack (the kernel maximum). wasm2c stops a program at call depth 200 with
@@ -1104,6 +1134,7 @@ right after first boot stopped after the first report line (cause not known); go
 | `tools/godbg/` | gdb server for the phone (section "godbg"): the user program, its driver (`driver/`), a test program (`testprog/`) |
 | `tools/gocrash/` | crash reports (section "gocrash"): the program, its driver (`driver/`), a program that crashes (`testcrash/`) |
 | `tools/gotrace/` | BTrace capture and analysis in the kernel (section "gotrace"): the program and its driver (`driver/`) |
+| `tools/goprof/` | a sampling profiler (section "goprof"): the program, its driver (`driver/`), the PC report (`report/`) |
 | `go/symbian/` | The Go package |
 | `template/` | Files for `gosym new` |
 

@@ -1470,6 +1470,128 @@ void gk_trace_status(unsigned* aRecords, unsigned* aDropped, unsigned* aQueued, 
 
 } // extern "C"
 
+// ---- sampling profiler (kernel.Profile*) ----
+// As Symbian's own sampler (kerneltest/e32utils/profiler): an NTimer with an ISR callback fires every period; the
+// variant's IRQ entry has pushed r0-r3, r12 and the interrupted pc on the IRQ stack (the layout __ArmVectorIrq
+// expects), so the interrupted pc is the word below the IRQ stack's top, and spsr_irq is the interrupted cpsr. The
+// callback puts (pc, cpsr, NThread*) into a ring of words; Go drains it. NTimer's layout (iPtr 8, iFunction 12,
+// iTriggerTime 16, iCompleteInDfc 20, iState 21) is the same in Nokia's 9.4 ekern (its OneShot, 2026-12-16).
+static TUint32* gPfRing;             // 3 words per sample; a power of two samples
+static TUint32 gPfSamples;           // ring size in samples
+static volatile TUint32 gPfHead, gPfTail;   // free-running sample counts
+static TUint32 gPfTaken, gPfDropped;
+static volatile TInt gPfRunning;
+static TInt gPfPeriod;
+static const TUint32* gPfIrqTop;
+static TUint32 gPfTimerMem[(sizeof(NTimer) + 3) / 4];   // no global constructor: set up in gk_prof_start
+
+// sp_irq, read in thread context (the IRQ stack is empty then): the top of the IRQ stack.
+static TUint32 IrqStackTop()
+	{
+	TUint32 sp;
+	asm volatile("mrs r1, cpsr\n\tbic r2, r1, #0x1f\n\torr r2, r2, #0xd2\n\tmsr cpsr_c, r2\n\tmov %0, sp\n\tmsr cpsr_c, r1"
+		: "=r"(sp) : : "r1", "r2", "memory");
+	return sp;
+	}
+
+static void PfTick(TAny*)
+	{
+	if (!gPfRunning)
+		return;
+	((NTimer*)gPfTimerMem)->Again(gPfPeriod);
+	TUint32 spsr;
+	asm volatile("mrs %0, spsr" : "=r"(spsr));
+	TUint32 pc = gPfIrqTop[-1];
+	NThread* t = NKern::CurrentThread();
+	if (gPfSamples - (gPfHead - gPfTail) == 0)
+		{
+		gPfDropped++;
+		return;
+		}
+	TUint32* p = gPfRing + 3 * (gPfHead & (gPfSamples - 1));
+	p[0] = pc;
+	p[1] = spsr;
+	p[2] = (TUint32)t;
+	gPfHead++;
+	gPfTaken++;
+	}
+
+extern "C" {
+
+// Starts sampling every aPeriod nanokernel ticks into a ring of aRingSamples (a power of two, 256..262144). Go thread.
+int gk_prof_start(int aPeriod, int aRingSamples)
+	{
+	if (gPfRunning)
+		return KErrInUse;
+	if (aPeriod < 1 || aRingSamples < 256 || aRingSamples > (1 << 18) || (aRingSamples & (aRingSamples - 1)))
+		return KErrArgument;
+	Kern::Free(gPfRing);
+	gPfRing = (TUint32*)Kern::Alloc(aRingSamples * 12);
+	if (!gPfRing)
+		return KErrNoMemory;
+	gPfSamples = aRingSamples;
+	gPfHead = gPfTail = gPfTaken = gPfDropped = 0;
+	gPfPeriod = aPeriod;
+	gPfIrqTop = (const TUint32*)IrqStackTop();
+	memclr(gPfTimerMem, sizeof(gPfTimerMem));
+	NTimer* t = (NTimer*)gPfTimerMem;
+	t->iFunction = PfTick;
+	t->iPtr = NULL;
+	gPfRunning = 1;
+	TInt r = t->OneShot(aPeriod);
+	if (r != KErrNone)
+		gPfRunning = 0;
+	return r;
+	}
+
+// Copies whole samples (3 words each) into aDst (at most aMax words): the number of words. Go thread.
+int gk_prof_read(unsigned* aDst, int aMax)
+	{
+	if (!gPfRing)
+		return 0;
+	TInt irq = NKern::DisableAllInterrupts();
+	TUint32 head = gPfHead;
+	NKern::RestoreInterrupts(irq);
+	TUint32 tail = gPfTail;
+	TInt n = 0;
+	while (tail != head && n + 3 <= aMax)
+		{
+		const TUint32* p = gPfRing + 3 * (tail & (gPfSamples - 1));
+		aDst[n] = p[0];
+		aDst[n + 1] = p[1];
+		aDst[n + 2] = p[2];
+		n += 3;
+		tail++;
+		}
+	irq = NKern::DisableAllInterrupts();
+	gPfTail = tail;
+	NKern::RestoreInterrupts(irq);
+	return n;
+	}
+
+// Stops sampling (the samples still in the ring can be read).
+void gk_prof_stop(void)
+	{
+	TInt irq = NKern::DisableAllInterrupts();
+	TBool was = gPfRunning;
+	gPfRunning = 0;
+	NKern::RestoreInterrupts(irq);
+	if (was)
+		((NTimer*)gPfTimerMem)->Cancel();
+	}
+
+// Samples taken, samples dropped (ring full), the nanokernel tick in microseconds.
+void gk_prof_status(unsigned* aTaken, unsigned* aDropped, unsigned* aTickUs)
+	{
+	TInt irq = NKern::DisableAllInterrupts();
+	*aTaken = gPfTaken;
+	*aDropped = gPfDropped;
+	NKern::RestoreInterrupts(irq);
+	*aTickUs = NKern::TickPeriod();
+	}
+
+} // extern "C"
+
 // ---- the logical channel ----
 class DGoKernChannel : public DLogicalChannelBase
 	{
