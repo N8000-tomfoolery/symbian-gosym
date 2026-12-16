@@ -1,0 +1,11 @@
+# godbg: a gdb server for the phone (gdb's remote protocol over TCP) on the godbg kernel driver (driver/). It starts
+# a program under the debugger; gdb on the PC connects with "target remote PHONE:2345". README.md.
+name = "godbg"
+uid3 = "0xe5800ad6"
+compiler = "tinygo-native"
+capabilities = ["AllFiles", "NetworkServices"]   # AllFiles: the driver; NetworkServices: the gdb connection
+console = true
+iap = 0                     # ask for the access point (qembian: Search for WLAN, qembian-open)
+heap_mb = 16
+sources = ["symbian/target.cpp"]
+version = "1.0.0"

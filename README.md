@@ -60,7 +60,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`). `examples/gobootlog` (a Go kernel extension that records the boot).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`). `examples/gobootlog` (a Go kernel extension that records the boot). Tools: `tools/godbg` (gdb on the phone, section "godbg"), `tools/gocrash` (crash reports, section "gocrash"), `tools/gotrace` (BTrace analysed in the kernel, section "gotrace").
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -510,6 +510,8 @@ the full Go runtime on wasm does not (79 ms GC), so that part is specific to Tin
 ## Debugging (native backend, qembian)
 
 Delve cannot work (it needs Linux `ptrace` and Go's full runtime) and TinyGo's `runtime/pprof` is a stub. Instead,
+On a phone (or without qembian's gdbstub) use `tools/godbg`, gdb over the network (section "godbg").
+
 gdb through qembian's debugger (`sydb dbg`, qembian `docs/sydb.md` "Debugger"), with TinyGo's debug information:
 
 ```
@@ -845,7 +847,13 @@ The Go side, package `gosym/symbian/kernel`:
 | `ServeHAL(group)` | Serve the HAL group (the kernel refuses 0, 1, 3 and 32 or more; a used group gives KErrInUse) |
 | `WatchEvents(kinds...)`, `NextEvent()` | Kernel events through a `DKernelEventHandler`: process and thread start and end, chunks, libraries; each with the object's full name |
 | `Read(addr, n)` | Kernel-visible memory (ROM, kernel data); an unmapped address gives an error, not a fault |
-| `PatchROM(addr, old, new)`, `RestoreROM(addr)` | Change XIP ROM bytes for every process through RAM shadow pages (`Epoc::AllocShadowPage`, `CopyToShadowMemory`, `FreezeShadowPage`, I-cache sync); `old` must match first |
+| `PatchROM(addr, old, new)`, `RestoreROM(addr)` | Change XIP ROM bytes for every process through RAM shadow pages (`Epoc::AllocShadowPage`, `CopyToShadowMemory`, I-cache sync; no `FreezeShadowPage`: on the ARM1136 the next patch in a frozen page faults the kernel); `old` must match first |
+| `Write(addr, old, new)`, `WriteKernel(addr, old, new)` | `Write`: through shadow pages in the ROM, else kernel RAM (`WriteKernel`: `Kern::SafeWrite`, the old bytes checked first) |
+| `ROM()`, `SuperPage()` | The XIP ROM's address range, the super page's address |
+| `HandleArgs(fn, types...)`, `Release(obj)` | Leading input words of a function are thread or process handles of the caller: the caller's thread turns them into opened kernel objects (`Kern::ObjectFromHandle`), Go releases them |
+| `DebugAttach`, `PollDebugStop`/`WaitDebugStop`, `DebugStop.SetRegs`/`.Resume`, `DebugRead`/`DebugWrite`, `DebugBreak`/`DebugUnbreak`, `DebugDetach` | A run-mode debugger for one process: an exception of one of its threads (a breakpoint is an undefined instruction) parks the thread in the kernel event handler; Go reads and changes its registers and resumes it. Breakpoints through the kernel's code modifier (`DebugSupport::ModifyCode`, global only). Used by `tools/godbg` |
+| `WatchCrashes(on)`, `PollCrash`/`NextCrash` | Exceptions of user threads in any process (except one under `DebugAttach`): for each, the thread's full name, exception type, fault address and status, registers, the code segment around the pc, 16 code bytes and 64 stack words, taken in the faulting thread before the kernel panics it (KERN-EXEC 3 as usual). A ring of 8 in the kernel; `Crash.Bytes`/`ParseCrash` pass one to a client. Used by `tools/gocrash` |
+| `TraceStart(categories, ringWords)`, `TraceRead(buf)`, `TraceStop()`, `TraceStatus()`, `ParseTrace(words, f)` | BTrace capture: a C handler in front of the kernel's BTrace handler (it runs in any context, also interrupts and the scheduler) puts the records of the chosen categories with a fast-counter timestamp into a ring of words; Go drains the ring on a timer and parses the records. Used by `tools/gotrace` |
 | `Log(msg)` | `Kern::Printf` (the serial log in qembian) |
 | `Ticks()`, `TickPeriod()`, `FreeRAM()`, `Wakeups()` | Kernel tick count, tick length, free RAM, kernel waits |
 
@@ -855,6 +863,11 @@ On the PC (`go test`, `gosym host`) the package has stand-ins: `kernel.Inject(fn
 Rules for driver code:
 
 - Any process can open the channel and call the HAL group: give every function that changes the system a `Require`.
+- Register `Require` and `HandleArgs` before the first `Next` or `Serve`: calls wait in the caller's thread until the
+  Go program asks for its first call (at most 10 s, then KErrNotReady). Without that wait a call that came before the
+  registration skipped them (seen on Nokia's kernel, where a client's first call came before the new Go thread ran).
+- A gosym program cannot hold TCB: a process loads only DLLs with at least its capabilities, and the S60 DLLs a gosym
+  program links (AknNotify, ...) are All -TCB. Gate functions on AllFiles at most.
 - Keep the work per call short: the caller waits in a critical section and cannot be killed meanwhile. A handler
   that never replies blocks its caller for ever (`Serve` replies `KErrNotSupported` when a handler returns without
   a reply).
@@ -865,7 +878,7 @@ Rules for driver code:
 - An endless loop without a blocking call holds the CPU at `kpriority`: threads below it stop.
 - New glue code: only kernel exports that Nokia's 9.4 `ekern.exe` (5800 v60.0.003) also has. The check: the
   driver's imports (`elf2e32 --dump=i`) by ordinal against the export table of Nokia's `ekern.exe` (symbian-5800
-  project: `scripts/ekern-import-check.py`; gokern 89 of 89, gobootlog 90 of 90 present). No `__e32_atomic_*`
+  project: `scripts/ekern-import-check.py`; gokern 89 of 89, gobootlog 90 of 90, gocrash 100 of 100, gotrace 107 of 107 present). No `__e32_atomic_*`
   (Symbian^3 only), also not through inline functions such as `DObject::Open()`; read kernel objects only through
   exported functions (`DObject::FullName`), not through fields (their offsets differ between 9.4 and Symbian^3); and
   any call that can take an exception through `OnSys`.
@@ -899,14 +912,107 @@ own 9.4 `ekern.exe`** (the composed ROM of the symbian-5800 project's Nokia-kern
 | `PatchROM` at ROM header + 0x180 (16 zero bytes) | the client then reads `gosym was here!!` there in user mode; a second patch over non-zero bytes: KErrNotFound; `RestoreROM`: zeros again |
 | `Require(12, CapTCB)`, a caller without TCB | KErrPermissionDenied (-46) and one PlatSec diagnostic; Go never saw the call |
 | Extension `gobootlog` at boot | started at tick 26 (qembian) / 16 (Nokia), before the file server's first thread; 254 and 267 events from boot (process and thread start and end), none lost; the client reads the timeline later |
+| gdb through `tools/godbg` (section "godbg") | breakpoints, registers, memory, Go backtraces of a gosym program over Wi-Fi |
 | Nil map write in a handler | `panic: ... assignment to entry in nil map`, Go thread ends, that call and later calls get -13; the phone runs on (`sydb ps`) |
 | Debug kernel's precondition checks (qembian's kernel) | no assertion |
 
 Not done yet (research notes in the symbian-5800 project, `work/GOLANG.md` section 9):
 
-- PDDs and hardware: Go cannot run in an interrupt. An ISR in C would queue a DFC that signals the Go semaphore.
+- PDDs and hardware: Go cannot run in an interrupt. The BTrace handler (section "gotrace") shows the pattern: C in
+  the interrupt, a ring, Go reads it; a DFC that signals the Go semaphore would wake Go at once instead of on a timer.
 - Asynchronous calls (`DoRequest`), a timeout for a Go thread that does not answer, a signed package for the real
   phone, kernel-side gdb symbols.
+
+## godbg: gdb on the phone
+
+`tools/godbg` is a gdb server that runs on the phone: gdb on the PC debugs a program on the phone over the network
+(gdb's remote protocol over TCP), on qembian and, when the driver is on it, on a real 5800. It is built on the kernel
+debugger of `gosym/symbian/kernel` (section "Kernel drivers"); the driver is `tools/godbg/driver` (`godbg.ldd`).
+
+```
+gosym build tools/godbg/driver; gosym build tools/godbg            # godbg.ldd and godbg.exe (AllFiles, NetworkServices)
+gosym build tools/godbg/testprog                                   # a test program; debug = true: build/gdbtest.debug.elf
+# copy godbg.ldd, godbg.exe and the program to C:\sys\bin, then on the phone:
+godbg [-p PORT] PROGRAM [ARGS]                                     # default port 2345
+# on the PC:
+gdb PROGRAM.debug.elf -ex "target remote PHONE:2345"
+```
+
+- godbg starts the program without running it, attaches the driver to it, puts a breakpoint on its entry point (ARM or
+  Thumb by the instruction there), runs it to that point, then waits for gdb. gdb gets the code and data addresses
+  through `qOffsets` (`TextSeg`, `DataSeg`: the load addresses), so the program's debug ELF needs no
+  `add-symbol-file`.
+- Supported: registers (`g`, `G`, `p`, `P`; the target description `org.gnu.gdb.arm.core`), memory (`m`, `M`; reads
+  show the original bytes where breakpoints are), software breakpoints (`Z0`, `z0`: Thumb `0xde01`, ARM `0xe7f001f0`,
+  both permanently undefined), continue (`c`, `C`, `vCont`), detach (`D`), kill (`k`). `vCont?` offers no step, so
+  gdb steps in software (temporary breakpoints at the next instruction).
+- On exit or detach the driver removes every breakpoint and lets stopped threads go on.
+- Limits: gdb sees one thread (the one that stopped last); other threads run on while one is stopped. No interrupt
+  (Ctrl-C). Breakpoints only in the program's own code: the code modifier writes them for every process that runs
+  that code, and only the debugged process's threads are caught. No attach to a running process yet.
+- The connection needs the phone's network (`iap = 0` in `gosym.toml`: the phone asks). In qembian: a Wi-Fi ROM
+  session with a port forward, `SYDB_WLAN_SLIRP_EXTRA="hostfwd=tcp:127.0.0.1:12345-:2345"`, and gdb to
+  `127.0.0.1:12345` (the symbian-5800 project's `work/emulation/WLAN-5800.md` has the Wi-Fi session settings).
+
+Verified (2026-12-16, qembian, 5800 v60.0.003 Wi-Fi ROM, on qembian's kernel and on Nokia's own 9.4 kernel; gdb 17 on
+the PC): stop at `_E32Startup`; `break main.work`, `continue` -> `Breakpoint 1, main.work (n=1) at main.go:15`, Go
+backtrace down to `tinygo_startTask`, `print n`, `print 'main.counter'`; `continue` steps over the breakpoint and stops
+there again (`n=4`); `set var 'main.counter' = 1000`, `detach`: the program goes on with `counter=1001`, `1002`, ...;
+a program that ends is reported to gdb (`W00`). No kernel fault.
+
+## gocrash: crash reports
+
+`tools/gocrash` writes a report for every crash of a user thread on the phone, without a debugger attached: the
+driver (`tools/gocrash/driver`, `gocrash.ldd`, `kernel.WatchCrashes`) takes the thread's state in the kernel's
+exception event, before the kernel panics the thread; the program names the addresses (a ROM file and offset from the
+XIP ROM directory, or the RAM code segment and offset) and saves one text file per crash.
+
+```
+gosym build tools/gocrash/driver; gosym build tools/gocrash        # gocrash.ldd and gocrash.exe (ReadDeviceData)
+gosym build tools/gocrash/testcrash                                # a program that crashes on purpose ("rom": in euser.dll)
+gocrash [-d DIR] [-n COUNT] [-t SECONDS]                           # default E:\crashes; until COUNT reports or SECONDS (0: no end)
+```
+
+A report: thread, tick, exception (`data abort at 0x8 (fault status 0x805)`), pc and lr with their place (`RAM code
+0x78724000+0x5f62 (Thumb)`, `sys\bin\euser.dll+0x5280 (ARM)`), sp, cpsr, r0 to r12, the code bytes at the pc, and the
+stack words that point into code. The driver keeps at most 8 crashes until the program takes them; more are counted
+as lost.
+
+Verified (2026-12-16, qembian, 5800 v60.0.003, qembian's kernel and Nokia's own 9.4 kernel): `testcrash` (a write to
+address 8 in its own code) and `testcrash rom` (the same write in `Mem::Copy` of `euser.dll`) each give one report with
+the right fault address, pc place and registers (r0 = 0x1234 in the first); the thread still gets KERN-EXEC 3. No
+kernel fault.
+
+## gotrace: BTrace analysed in the kernel
+
+`tools/gotrace` captures kernel trace (BTrace) for some seconds and lets Go in the kernel analyse it
+(`tools/gotrace/driver`, `gotrace.ldd`, `kernel.Trace*`): CPU time and thread switches per thread, interrupts and
+IDFCs, records per second and dropped records.
+
+```
+gosym build tools/gotrace/driver; gosym build tools/gotrace        # gotrace.ldd and gotrace.exe (ReadDeviceData)
+gotrace [SECONDS [CATEGORY,...]]                                    # default 10 s, categories 3,4 (names, CPU usage)
+```
+
+- The handler is C (`kglue.cpp`, "BTrace capture"): it runs in any context, so it allocates nothing, takes only the
+  interrupt lock and wakes nobody. Go reads the ring every 20 ms (`TraceRead`); a 1 MB ring holds several seconds of
+  categories 3 and 4.
+- Records have the kernel trace buffer's format with a timestamp (`NKern::FastCounter`): the same as qembian's
+  `btcap.ldd` and its `btrace-timeline.py`.
+- When the fast counter does not move, the report has switch counts only.
+
+Verified (2026-12-16, qembian, 5800 v60.0.003, 10 s of categories 3 and 4 while the menu opens):
+
+| | qembian's kernel | Nokia's 9.4 kernel |
+|---|---|---|
+| Records | 67452 (6734/s), 0 dropped | 83022 (8292/s), 0 dropped |
+| Threads named / ran | 156 / 69 | 166 / 104 |
+| CPU per thread | Null 69.6%, AknIconServer 4.9%, ALF 3.9%, Menu 3.8%, ... | none: the fast counter stood still (cause not known yet); switch counts only |
+| Interrupts, IDFCs | 10112, 1135 | 11774, 2393 |
+| Go's own thread | 0.5% of the CPU | |
+
+So Nokia's 9.4 kernel has BTrace with categories 3 and 4 compiled in. With `console = true`, one run on Nokia's kernel
+right after first boot stopped after the first report line (cause not known); gotrace writes to the debug log only.
 
 ## Limits
 
@@ -950,7 +1056,11 @@ Not done yet (research notes in the symbian-5800 project, `work/GOLANG.md` secti
 | `runtime/kernel/kglue.cpp` | `kind = "ldd"`, `"kext"`: the LDD (factory, channel, HAL group; extension entry), the Go thread, the OnSys trampoline, kernel events, memory and ROM hooks, and TinyGo's libc and Linux system calls on the kernel API (section "Kernel drivers") |
 | `runtime/kernel/gokern.h` | The contract between a gosym driver and its clients (`RGoKern`) |
 | `runtime/kernel/build-ldd.sh` | Links the driver in qembian's legacy container (the kernel SDK) |
-| `go/symbian/kernel/` | The Go side of a driver: calls, kernel events, log, ticks |
+| `go/symbian/kernel/` | The Go side of a driver: calls, capability checks, handle arguments, kernel events, memory and ROM, the debugger, log, ticks |
+| `go/symbian/kdriver/`, `runtime/kdriverglue.cpp` | The user side: open a gosym driver's channel and call it, HAL calls, ROM addresses |
+| `tools/godbg/` | gdb server for the phone (section "godbg"): the user program, its driver (`driver/`), a test program (`testprog/`) |
+| `tools/gocrash/` | crash reports (section "gocrash"): the program, its driver (`driver/`), a program that crashes (`testcrash/`) |
+| `tools/gotrace/` | BTrace capture and analysis in the kernel (section "gotrace"): the program and its driver (`driver/`) |
 | `go/symbian/` | The Go package |
 | `template/` | Files for `gosym new` |
 

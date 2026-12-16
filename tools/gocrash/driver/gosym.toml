@@ -1,0 +1,9 @@
+# gocrash.ldd: the kernel side of gocrash (../): records every user-mode exception of every process
+# (gosym/symbian/kernel WatchCrashes) and hands the reports to the client. Reading them needs ReadDeviceData.
+# kind = "kext" (and a ROM stand-in, as examples/gobootlog) would catch crashes from boot. README.md in ../.
+name = "gocrash"
+uid3 = "0xe5800ad8"
+kind = "ldd"
+compiler = "tinygo-native"
+kheap_kb = 1024
+version = "1.0.0"

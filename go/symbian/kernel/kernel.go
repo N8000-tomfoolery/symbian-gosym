@@ -25,6 +25,9 @@ const (
 	KErrDied             = -13
 	KErrPermissionDenied = -46
 	KErrTimedOut         = -33
+	KErrInUse            = -14
+	KErrBadHandle        = -8
+	KErrNotReady         = -18
 )
 
 // A Request is one RGoKern::Call of a user-side client.
@@ -274,4 +277,35 @@ func require(source, fn int, caps []Capability) error {
 		return Error(r)
 	}
 	return nil
+}
+
+// WriteKernel replaces old with new in kernel RAM at addr (kernel data, the super page; not the ROM: PatchROM). The
+// old bytes must be there (KErrNotFound otherwise); an unmapped address gives KErrArgument, not a fault.
+func WriteKernel(addr uint32, old, new []byte) error {
+	if len(new) == 0 || len(old) != len(new) {
+		return Error(KErrArgument)
+	}
+	if r := kernelWrite(addr, old, new); r != KErrNone {
+		return Error(r)
+	}
+	return nil
+}
+
+// ROM returns the XIP ROM's address range (TRomHeader iRomBase, iRomSize).
+func ROM() (base, size uint32) { return romRange() }
+
+// SuperPage returns the address of the kernel's super page.
+func SuperPage() uint32 { return superPage() }
+
+// Write replaces old with new at addr: through shadow pages in the XIP ROM (PatchROM), else in kernel RAM
+// (WriteKernel). The range must not cross the ROM's end.
+func Write(addr uint32, old, new []byte) error {
+	base, size := ROM()
+	if addr >= base && addr-base < size {
+		if uint64(addr)+uint64(len(new)) > uint64(base)+uint64(size) {
+			return Error(KErrArgument)
+		}
+		return PatchROM(addr, old, new)
+	}
+	return WriteKernel(addr, old, new)
 }

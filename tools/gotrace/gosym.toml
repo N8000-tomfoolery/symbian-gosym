@@ -1,0 +1,7 @@
+# gotrace: runs a BTrace capture through gotrace.ldd (driver/) and prints the kernel-side analysis. README.md.
+name = "gotrace"
+uid3 = "0xe5800adc"
+compiler = "tinygo-native"
+capabilities = ["ReadDeviceData"]
+console = false             # output to the debug log (a console window blocked once on Nokia's kernel, first boot)
+version = "1.0.0"

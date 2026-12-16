@@ -34,6 +34,7 @@
 #define __REMOVE_PLATSEC_DIAGNOSTIC_STRINGS__
 #include <kernel/kern_priv.h>
 #include <kernel/cache.h>
+#include <arm.h>                 // TArmExcInfo (kernel.Debug*)
 #include <e32rom.h>              // TRomHeader, TRomImageHeader (FillEhdr: an extension in ROM)
 #include <platform.h>            // Epoc::RomHeader, the shadow pages
 #include "gosym-config.h"   // GOSYM_KDRV_NAME ("name"), GOSYM_KHEAP_KB, GOSYM_KPRIORITY (gosym.toml)
@@ -79,6 +80,7 @@ static volatile TInt gState;       // 0 starting, 1 running, 2 ended
 static volatile TInt gExitCode;
 static DThread* gGoThread;
 static volatile TUint gWakeups;
+static volatile TInt gReady;       // 1 once Go asked for its first call: its Require and HandleArgs are registered
 
 // The Go thread's supervisor stack (OnSys, below): sp near its top at GoThread entry, and the sp for OnSys calls.
 const TInt KSchedReserve = 6 * 1024;
@@ -146,11 +148,17 @@ const TInt KEventRing = 64;
 static TGoEvent gEvents[KEventRing];
 static TInt gEvHead, gEvCount;     // under gLock
 static TUint gEvLost;
+static TInt gCrashHead, gCrashCount;    // the crash report ring (kernel.WatchCrashes, below), under gLock
+static TUint gCrashLost;
 static TUint gEvMask;              // bit per TKernelEvent
 static DKernelEventHandler* gEvHandler;
 
+static TUint DebugExc(TArmExcInfo* aInfo);   // below: kernel.Debug*
+
 static TUint EventCb(TKernelEvent aEvent, TAny* a1, TAny*, TAny*)
 	{
+	if (aEvent == EEventHwExc)
+		return DebugExc((TArmExcInfo*)a1);
 	if (aEvent >= 32 || !(gEvMask & (1u << aEvent)) || gState != 1 || !a1)
 		return DKernelEventHandler::ERunNext;
 	TBuf8<80> name;
@@ -175,18 +183,10 @@ static TUint EventCb(TKernelEvent aEvent, TAny* a1, TAny*, TAny*)
 // ---- the C functions of the Go side (go/symbian/kernel) ----
 extern "C" {
 
-// Starts (or changes) the event watch: aMask has bit (1 << TKernelEvent) for each wanted event. Go thread only.
-int gk_watch(unsigned aMask)
+// The one kernel event handler of the driver (object events for kernel.WatchEvents, exceptions for kernel.Debug*).
+static TInt EnsureEventHandler()
 	{
-	// Only events whose a1 is a DObject (FullName): not exceptions, user traces, code segments, devices, and not the
-	// update events (they can come with the process lock held).
-	const TUint KObjectEvents = (1u << EEventAddProcess) | (1u << EEventRemoveProcess) | (1u << EEventAddThread) |
-		(1u << EEventStartThread) | (1u << EEventKillThread) | (1u << EEventRemoveThread) | (1u << EEventNewChunk) |
-		(1u << EEventDeleteChunk) | (1u << EEventAddLibrary) | (1u << EEventRemoveLibrary);
-	if (aMask & ~KObjectEvents)
-		return KErrNotSupported;
-	gEvMask = aMask;
-	if (gEvHandler || !aMask)
+	if (gEvHandler)
 		return KErrNone;
 	gEvHandler = new DKernelEventHandler(EventCb, NULL);
 	if (!gEvHandler)
@@ -198,6 +198,20 @@ int gk_watch(unsigned aMask)
 		gEvHandler = NULL;
 		}
 	return r;
+	}
+
+// Starts (or changes) the event watch: aMask has bit (1 << TKernelEvent) for each wanted event. Go thread only.
+int gk_watch(unsigned aMask)
+	{
+	// Only events whose a1 is a DObject (FullName): not exceptions, user traces, code segments, devices, and not the
+	// update events (they can come with the process lock held).
+	const TUint KObjectEvents = (1u << EEventAddProcess) | (1u << EEventRemoveProcess) | (1u << EEventAddThread) |
+		(1u << EEventStartThread) | (1u << EEventKillThread) | (1u << EEventRemoveThread) | (1u << EEventNewChunk) |
+		(1u << EEventDeleteChunk) | (1u << EEventAddLibrary) | (1u << EEventRemoveLibrary);
+	if (aMask & ~KObjectEvents)
+		return KErrNotSupported;
+	gEvMask = aMask;
+	return aMask ? EnsureEventHandler() : KErrNone;
 	}
 
 // Takes the oldest event: returns 1 and fills in kind, ticks and name (up to aMax bytes), or returns 0.
@@ -235,6 +249,7 @@ unsigned gk_wakeups(void) { return gWakeups; }
 // Takes the oldest queued request: returns its handle and fills in its numbers, or returns 0.
 unsigned gk_next(int* aFunction, int* aInLen, int* aOutMax, int* aSource, unsigned* aCaps)
 	{
+	gReady = 1;
 	NKern::FMWait(&gLock);
 	TGoReq* r = gReqs;
 	while (r && r->iState != 0)
@@ -294,9 +309,9 @@ static TInt Queued()
 	TGoReq* r = gReqs;
 	while (r && r->iState != 0)
 		r = r->iNext;
-	TInt events = gEvCount;
+	TInt events = gEvCount + gCrashCount;
 	NKern::FMSignal(&gLock);
-	return r != NULL || events > 0;   // a new call or a kernel event
+	return r != NULL || events > 0;   // a new call, a kernel event or a crash report
 	}
 
 int gs_idle_wait(long long aUs)
@@ -581,6 +596,41 @@ static TInt StartGo()
 const TInt KReqFunctions = 64;
 static TUint32 gRequired[2][KReqFunctions];
 
+// Handle arguments (kernel.HandleArgs): for a function, up to 4 leading input words that are handles of the caller
+// (thread or process). The caller's thread turns each into an opened kernel object (Kern::ObjectFromHandle and
+// CheckedOpen under the system lock) and puts the object's address in its place; Go releases it (kernel.Release).
+// So Go gets kernel objects without field access or container mutexes, the same way on 9.4 and Symbian^3.
+static TUint8 gHandleTypes[2][KReqFunctions][4];   // 0 none, 1 + TObjectType (EThread 0, EProcess 1)
+
+static TInt ResolveHandles(DThread* aMe, TInt aSource, TInt aFunction, TUint8* aBuf, TInt aLen)
+	{
+	if (aFunction < 0 || aFunction >= KReqFunctions)
+		return KErrNone;
+	const TUint8* types = gHandleTypes[aSource][aFunction];
+	DObject* done[4] = { 0, 0, 0, 0 };
+	for (TInt i = 0; i < 4 && types[i]; i++)
+		{
+		if (aLen < 4 * (i + 1))
+			return KErrArgument;
+		TInt h;
+		memcpy(&h, aBuf + 4 * i, 4);
+		NKern::LockSystem();
+		DObject* o = Kern::ObjectFromHandle(aMe, h, types[i] - 1);
+		if (o)
+			o->CheckedOpen();
+		NKern::UnlockSystem();
+		if (!o)
+			{
+			for (TInt j = 0; j < i; j++)
+				done[j]->Close(NULL);
+			return KErrBadHandle;
+			}
+		done[i] = o;
+		memcpy(aBuf + 4 * i, &o, 4);
+		}
+	return KErrNone;
+	}
+
 // ---- calls into Go: channel DoControl and HAL functions (the same contract, runtime/kernel/gokern.h) ----
 // Runs in the caller's thread, all of it in a critical section (the caller cannot die while Go holds req, which is
 // on this stack). The user descriptors are read and written with Kern::ThreadDesRead/ThreadDesWrite: they return
@@ -589,6 +639,17 @@ static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
 	{
 	if (gState == 2)
 		return KErrDied;
+	// Wait (in the caller's thread) until the Go program asked for its first call: before that its kernel.Require and
+	// kernel.HandleArgs may not be registered yet, and the call would skip them. Found on Nokia's kernel, where a
+	// client's first call came before the new Go thread had run [verified].
+	for (TInt waited = 0; !gReady; waited++)
+		{
+		if (gState == 2)
+			return KErrDied;
+		if (waited >= 1000)
+			return KErrNotReady;
+		NKern::Sleep(10000 / NKern::TickPeriod() + 1);   // about 10 ms
+		}
 	DThread* me = &Kern::CurrentThread();
 	TInt inLen = 0, outMax = 0;
 	if (a1)
@@ -626,6 +687,8 @@ static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
 		TPtr8 in(buf, inLen);
 		result = Kern::ThreadDesRead(me, a1, in, 0, 0);
 		}
+	if (result == KErrNone)
+		result = ResolveHandles(me, aSource, aFunction, buf, inLen);
 	if (result == KErrNone)
 		{
 		TGoReq req;
@@ -743,10 +806,41 @@ static TInt RomPatchOnSys(TAny* aArgs)
 		if (r != KErrNone && r != KErrAlreadyExists)
 			return r;
 		}
-	TInt r = Epoc::CopyToShadowMemory(a->iAddr, (TLinAddr)a->iBuf, a->iLen);
-	for (TUint p = first; p <= last; p += page)
-		Epoc::FreezeShadowPage(p);
+	// At most 32 bytes per CopyToShadowMemory (mmubase.cpp). No FreezeShadowPage: on the ARM1136 (no memory type
+	// remapping) CopyToShadowMemory is a plain memcpy to the ROM address, so a frozen (read-only) page faults the kernel
+	// at the next patch in it [verified in qembian]. The shadow page stays writable for the kernel only.
+	TInt r = KErrNone;
+	for (TInt done = 0; done < a->iLen && r == KErrNone; done += 32)
+		{
+		TInt n = a->iLen - done < 32 ? a->iLen - done : 32;
+		r = Epoc::CopyToShadowMemory(a->iAddr + done, (TLinAddr)(a->iBuf + done), n);
+		}
 	Cache::IMB_Range(a->iAddr, a->iLen);
+	return r;
+	}
+
+// Kernel RAM (kernel.WriteKernel): read-modify-write of the covering words with Kern::SafeRead/SafeWrite, after
+// checking that the old bytes are there (KErrNotFound if not, KErrArgument if the range is not mapped).
+struct TWriteArgs { TUint iAddr; const TUint8* iOld; const TUint8* iNew; TInt iLen; };
+static TInt SafeWriteOnSys(TAny* aArgs)
+	{
+	TWriteArgs* a = (TWriteArgs*)aArgs;
+	TUint start = a->iAddr & ~3u, end = (a->iAddr + a->iLen + 3) & ~3u, off = a->iAddr - start;
+	TUint8* tmp = (TUint8*)Kern::Alloc(end - start);
+	if (!tmp)
+		return KErrNoMemory;
+	TInt r = KErrNone;
+	if (Kern::SafeRead((const TAny*)start, tmp, end - start) != NULL)
+		r = KErrArgument;
+	else if (memcompare(tmp + off, a->iLen, a->iOld, a->iLen) != 0)
+		r = KErrNotFound;
+	else
+		{
+		memcpy(tmp + off, a->iNew, a->iLen);
+		if (Kern::SafeWrite((TAny*)start, tmp, end - start) != NULL)
+			r = KErrArgument;
+		}
+	Kern::Free(tmp);
 	return r;
 	}
 
@@ -789,7 +883,7 @@ int gk_safe_read(unsigned aAddr, void* aDst, int aLen)
 	}
 
 // ROM patching through RAM shadow pages (kernel.PatchROM): shadows every page of [aAddr, aAddr+aLen), copies the
-// bytes in, freezes the pages again and syncs the instruction cache. The change is global (every process sees it)
+// bytes in (32 at a time) and syncs the instruction cache. The change is global (every process sees it)
 // and lasts until RestoreROM or a restart.
 int gk_rom_patch(unsigned aAddr, const void* aSrc, int aLen)
 	{
@@ -799,11 +893,573 @@ int gk_rom_patch(unsigned aAddr, const void* aSrc, int aLen)
 	return OnSys(RomPatchOnSys, &a);
 	}
 
+// Writes kernel RAM (not ROM: kernel.PatchROM) where the old bytes are (kernel.WriteKernel).
+int gk_kernel_write(unsigned aAddr, const void* aOld, const void* aNew, int aLen)
+	{
+	if (aLen <= 0)
+		return KErrArgument;
+	TWriteArgs a = { aAddr, (const TUint8*)aOld, (const TUint8*)aNew, aLen };
+	return OnSys(SafeWriteOnSys, &a);
+	}
+
+// The XIP ROM's address range (kernel.ROM) and the super page's address (kernel.SuperPage).
+void gk_rom_range(unsigned* aBase, unsigned* aSize)
+	{
+	const TRomHeader& h = Epoc::RomHeader();
+	*aBase = h.iRomBase;
+	*aSize = h.iRomSize;
+	}
+
+unsigned gk_superpage(void) { return (unsigned)&Kern::SuperPage(); }
+
 // Gives the ROM page back (drops the shadow page with every patch in it).
 int gk_rom_restore(unsigned aAddr)
 	{
 	TMemArgs a = { aAddr, NULL, 0 };
 	return OnSys(RomRestoreOnSys, &a);
+	}
+
+} // extern "C"
+
+// ---- debugging (kernel.Debug*): a run-mode debugger for one user process ----
+// An exception of a thread of the attached process (a breakpoint: an undefined instruction that DebugSupport::
+// ModifyCode wrote; or any fault) reaches DebugExc through the kernel event handler, in that thread, with no lock held
+// (kernel/arm/ckernel.cpp, EEventHwExc). DebugExc parks the thread there and reports a stop to Go. Go reads and
+// changes the saved registers (TArmExcInfo) and resumes it: handled (the thread goes on with those registers) or
+// passed on (the kernel's normal handling: usually a panic). Other threads of the process keep running.
+struct TDbgStop
+	{
+	TDbgStop* iNext;
+	TInt iState;             // 0 new, 1 reported to Go
+	TArmExcInfo* iInfo;
+	TInt iPass;
+	NFastSemaphore iGo;
+	};
+static DProcess* gDbgProcess;        // attached process (an opened reference), or NULL
+static DThread* gDbgThread;          // a thread of it (an opened reference): the address space for memory and code
+static TDbgStop* gStops;             // under gLock
+static TBool gCodeModifier;
+
+static void RecordCrash(TArmExcInfo* aInfo);
+static volatile TInt gCrashWatch;
+
+static TUint DebugExc(TArmExcInfo* aInfo)
+	{
+	if (gState != 1)
+		return DKernelEventHandler::ERunNext;
+	if (!gDbgProcess || &Kern::CurrentProcess() != gDbgProcess)
+		{
+		if (gCrashWatch)
+			RecordCrash(aInfo);          // then the kernel's normal handling (a panic)
+		return DKernelEventHandler::ERunNext;
+		}
+	TDbgStop s;
+	s.iNext = NULL;
+	s.iState = 0;
+	s.iInfo = aInfo;
+	s.iPass = 0;
+	s.iGo.iCount = 0;
+	NKern::FSSetOwner(&s.iGo, NULL);
+	NKern::ThreadEnterCS();                  // the thread cannot die while Go holds s (on this stack)
+	NKern::FMWait(&gLock);
+	TBool queued = EFalse;
+	if (gDbgProcess && gState == 1)
+		{
+		TDbgStop** pp = &gStops;
+		while (*pp)
+			pp = &(*pp)->iNext;
+		*pp = &s;
+		queued = ETrue;
+		}
+	NKern::FMSignal(&gLock);
+	if (!queued)
+		{
+		NKern::ThreadLeaveCS();
+		return DKernelEventHandler::ERunNext;
+		}
+	Kern::SemaphoreSignal(*gGoSem);
+	NKern::FSWait(&s.iGo);
+	NKern::ThreadLeaveCS();
+	return s.iPass ? (TUint)DKernelEventHandler::ERunNext : (TUint)DKernelEventHandler::EExcHandled;
+	}
+
+// Takes a stop out of the list and wakes its thread (gLock held by the caller; released here).
+static void ResumeStop(TDbgStop* aStop, TInt aPass)
+	{
+	TDbgStop** pp = &gStops;
+	while (*pp && *pp != aStop)
+		pp = &(*pp)->iNext;
+	if (*pp)
+		*pp = aStop->iNext;
+	aStop->iPass = aPass;
+	NKern::FSSignal(&aStop->iGo, &gLock);    // releases gLock
+	}
+
+static TDbgStop* FindStop(TUint aToken)
+	{
+	for (TDbgStop* s = gStops; s; s = s->iNext)
+		if ((TUint)s == aToken)
+			return s;
+	return NULL;
+	}
+
+// The saved registers in gdb's order: r0..r12, sp, lr, pc, cpsr.
+static void GetRegs(const TArmExcInfo* a, TUint32* r)
+	{
+	r[0] = a->iR0; r[1] = a->iR1; r[2] = a->iR2; r[3] = a->iR3; r[4] = a->iR4; r[5] = a->iR5; r[6] = a->iR6;
+	r[7] = a->iR7; r[8] = a->iR8; r[9] = a->iR9; r[10] = a->iR10; r[11] = a->iR11; r[12] = a->iR12;
+	r[13] = a->iR13; r[14] = a->iR14; r[15] = a->iR15; r[16] = a->iCpsr;
+	}
+
+static void SetRegs(TArmExcInfo* a, const TUint32* r)
+	{
+	a->iR0 = r[0]; a->iR1 = r[1]; a->iR2 = r[2]; a->iR3 = r[3]; a->iR4 = r[4]; a->iR5 = r[5]; a->iR6 = r[6];
+	a->iR7 = r[7]; a->iR8 = r[8]; a->iR9 = r[9]; a->iR10 = r[10]; a->iR11 = r[11]; a->iR12 = r[12];
+	a->iR13 = r[13]; a->iR14 = r[14]; a->iR15 = r[15];
+	// Only the flags and the Thumb bit of the user CPSR may change (not the mode or the interrupt masks).
+	a->iCpsr = (a->iCpsr & ~0xf0000020u) | (r[16] & 0xf0000020u);
+	}
+
+struct TDbgMem { TUint iAddr; TUint8* iBuf; TInt iLen; TUint iValue; };
+static TInt DbgReadOnSys(TAny* aArgs)
+	{
+	TDbgMem* m = (TDbgMem*)aArgs;
+	return Kern::ThreadRawRead(gDbgThread, (const TAny*)m->iAddr, m->iBuf, m->iLen);
+	}
+static TInt DbgWriteOnSys(TAny* aArgs)
+	{
+	TDbgMem* m = (TDbgMem*)aArgs;
+	return Kern::ThreadRawWrite(gDbgThread, (TAny*)m->iAddr, m->iBuf, m->iLen, NULL);
+	}
+static TInt DbgBreakOnSys(TAny* aArgs)
+	{
+	TDbgMem* m = (TDbgMem*)aArgs;
+	// Exactly EBreakpointGlobal: the code modifier refuses any other type value (KErrNotSupported) [verified].
+	TInt r = DebugSupport::ModifyCode(gDbgThread, m->iAddr, m->iLen, m->iValue, DebugSupport::EBreakpointGlobal);
+	if (r > 0)
+		Cache::IMB_Range(m->iAddr, m->iLen);
+	return r < 0 ? r : KErrNone;
+	}
+static TInt DbgUnbreakOnSys(TAny* aArgs)
+	{
+	TDbgMem* m = (TDbgMem*)aArgs;
+	TInt r = DebugSupport::RestoreCode(gDbgThread, m->iAddr);
+	Cache::IMB_Range(m->iAddr & ~3u, 4);
+	return r;
+	}
+
+extern "C" {
+
+// Marks function aFunction's leading input words as handles (kernel.HandleArgs): aTypes[i] = 1 + TObjectType.
+int gk_handle_args(int aSource, int aFunction, const unsigned char* aTypes, int aCount)
+	{
+	if (aSource < 0 || aSource > 1 || aFunction < 0 || aFunction >= KReqFunctions || aCount < 0 || aCount > 4)
+		return KErrArgument;
+	for (TInt i = 0; i < 4; i++)
+		gHandleTypes[aSource][aFunction][i] = i < aCount ? aTypes[i] : 0;
+	return KErrNone;
+	}
+
+// Releases an object from a handle argument (kernel.Release).
+void gk_release(unsigned aObject)
+	{
+	if (aObject)
+		((DObject*)aObject)->Close(NULL);
+	}
+
+// Attaches to a process (kernel.DebugAttach): takes over the two references.
+int gk_dbg_attach(unsigned aThread, unsigned aProcess)
+	{
+	if (gDbgProcess)
+		return KErrInUse;
+	if (!gCodeModifier)
+		{
+		TUint caps = 0;
+		TInt r = DebugSupport::InitialiseCodeModifier(caps, 64);
+		if (r != KErrNone && r != KErrAlreadyExists)
+			return r;
+		gCodeModifier = ETrue;
+		}
+	TInt r = EnsureEventHandler();
+	if (r != KErrNone)
+		return r;
+	NKern::FMWait(&gLock);
+	gDbgThread = (DThread*)aThread;
+	gDbgProcess = (DProcess*)aProcess;
+	NKern::FMSignal(&gLock);
+	return KErrNone;
+	}
+
+// Detaches: every parked thread goes on (handled, with its registers as they are now); the references are released.
+// Breakpoints must be removed before (kernel.DebugUnbreak).
+void gk_dbg_detach(void)
+	{
+	NKern::FMWait(&gLock);
+	DProcess* p = gDbgProcess;
+	DThread* t = gDbgThread;
+	gDbgProcess = NULL;
+	gDbgThread = NULL;
+	while (gStops)
+		{
+		ResumeStop(gStops, 0);
+		NKern::FMWait(&gLock);
+		}
+	NKern::FMSignal(&gLock);
+	if (t)
+		t->Close(NULL);
+	if (p)
+		p->Close(NULL);
+	}
+
+// The next stop not reported yet: its token, registers (17 words) and exception code (0 prefetch abort, 1 data
+// abort, 2 undefined instruction) and fault address; or 0.
+unsigned gk_dbg_next_stop(unsigned* aRegs, int* aExc, unsigned* aFault)
+	{
+	NKern::FMWait(&gLock);
+	TDbgStop* s = gStops;
+	while (s && s->iState != 0)
+		s = s->iNext;
+	if (s)
+		{
+		s->iState = 1;
+		GetRegs(s->iInfo, (TUint32*)aRegs);
+		*aExc = s->iInfo->iExcCode;
+		*aFault = s->iInfo->iFaultAddress;
+		}
+	NKern::FMSignal(&gLock);
+	return (unsigned)s;
+	}
+
+int gk_dbg_set_regs(unsigned aToken, const unsigned* aRegs)
+	{
+	NKern::FMWait(&gLock);
+	TDbgStop* s = FindStop(aToken);
+	if (s)
+		SetRegs(s->iInfo, (const TUint32*)aRegs);
+	NKern::FMSignal(&gLock);
+	return s ? KErrNone : KErrNotFound;
+	}
+
+int gk_dbg_resume(unsigned aToken, int aPass)
+	{
+	NKern::FMWait(&gLock);
+	TDbgStop* s = FindStop(aToken);
+	if (!s)
+		{
+		NKern::FMSignal(&gLock);
+		return KErrNotFound;
+		}
+	ResumeStop(s, aPass);
+	return KErrNone;
+	}
+
+// Memory of the attached process (Kern::ThreadRawRead/Write: KErrBadDescriptor for a bad address).
+int gk_dbg_read(unsigned aAddr, void* aDst, int aLen)
+	{
+	if (!gDbgThread || aLen <= 0)
+		return KErrNotReady;
+	TDbgMem m = { aAddr, (TUint8*)aDst, aLen, 0 };
+	return OnSys(DbgReadOnSys, &m);
+	}
+
+int gk_dbg_write(unsigned aAddr, const void* aSrc, int aLen)
+	{
+	if (!gDbgThread || aLen <= 0)
+		return KErrNotReady;
+	TDbgMem m = { aAddr, (TUint8*)aSrc, aLen, 0 };
+	return OnSys(DbgWriteOnSys, &m);
+	}
+
+// A breakpoint: aSize bytes (2 Thumb, 4 ARM) of aValue at aAddr, through the kernel's code modifier (RAM code and
+// ROM alike; global: every process that runs this code takes the exception, so set breakpoints only in code that only
+// the attached process runs).
+int gk_dbg_break(unsigned aAddr, int aSize, unsigned aValue)
+	{
+	if (!gDbgThread)
+		return KErrNotReady;
+	TDbgMem m = { aAddr, NULL, aSize, aValue };
+	return OnSys(DbgBreakOnSys, &m);
+	}
+
+int gk_dbg_unbreak(unsigned aAddr)
+	{
+	if (!gDbgThread)
+		return KErrNotReady;
+	TDbgMem m = { aAddr, NULL, 0, 0 };
+	return OnSys(DbgUnbreakOnSys, &m);
+	}
+
+} // extern "C"
+
+// ---- crash reports (kernel.WatchCrashes): every user-mode exception of every process (but the debugged one) ----
+// DebugExc calls RecordCrash in the crashing thread, on its own supervisor stack, before the kernel's normal handling
+// (a KERN-EXEC 3 panic). It copies the registers, the thread's full name, the code segment that holds the pc (base and
+// size: kernel code segments have no exported name; the Go side names ROM code from the ROM directory), the code
+// around the pc and the top of the user stack (Kern::KUSafeRead: with user rights, a bad address ends the copy and
+// does not fault). Reports go into a ring of 8; the Go thread is woken.
+struct TCrash
+	{
+	TUint iTicks;
+	TInt iExc;
+	TUint32 iFault, iFsr;
+	TUint32 iRegs[17];
+	TUint32 iCodeBase, iCodeSize;    // 0 when the pc is in no code segment
+	TUint32 iCodeAt;                 // address of iCode (pc - 8, word aligned)
+	TUint32 iCode[4];
+	TInt iCodeLen;                   // bytes of iCode read
+	TInt iStackLen;                  // bytes of iStack read (from sp)
+	TUint32 iStack[64];
+	TBuf8<128> iName;
+	};
+const TInt KCrashRing = 8;
+__ASSERT_COMPILE(_FOFF(TCrash, iName) == 376);   // = crashFixed in go/symbian/kernel/crash.go
+static TCrash gCrashes[KCrashRing];
+
+// Reads aLen bytes (a multiple of 4) of the current thread's user memory: the number read before a bad address.
+static TInt UserRead(TUint32 aAddr, TUint32* aDst, TInt aLen)
+	{
+	TInt done = 0;
+	for (; done < aLen; done += 4)
+		if (Kern::KUSafeRead((const TAny*)(aAddr + done), (TUint8*)aDst + done, 4) != NULL)
+			break;
+	return done;
+	}
+
+static void RecordCrash(TArmExcInfo* aInfo)
+	{
+	TCrash c;
+	c.iTicks = NKern::TickCount();
+	c.iExc = aInfo->iExcCode;
+	c.iFault = aInfo->iFaultAddress;
+	c.iFsr = aInfo->iFaultStatus;
+	GetRegs(aInfo, c.iRegs);
+	Kern::CurrentThread().FullName(c.iName);
+	c.iCodeBase = c.iCodeSize = 0;
+	NKern::ThreadEnterCS();
+	Kern::AccessCode();
+	DCodeSeg* seg = Kern::CodeSegFromAddress(c.iRegs[15], &Kern::CurrentProcess());
+	if (seg)
+		{
+		TModuleMemoryInfo mi;
+		Kern::CodeSegGetMemoryInfo(*seg, mi, &Kern::CurrentProcess());
+		c.iCodeBase = mi.iCodeBase;
+		c.iCodeSize = mi.iCodeSize + mi.iConstDataSize;
+		}
+	Kern::EndAccessCode();
+	NKern::ThreadLeaveCS();
+	c.iCodeAt = (c.iRegs[15] - 8) & ~3u;
+	c.iCodeLen = UserRead(c.iCodeAt, c.iCode, sizeof c.iCode);
+	c.iStackLen = UserRead(c.iRegs[13] & ~3u, c.iStack, sizeof c.iStack);
+	NKern::FMWait(&gLock);
+	if (gCrashCount == KCrashRing)
+		gCrashLost++;
+	else
+		{
+		gCrashes[(gCrashHead + gCrashCount) % KCrashRing] = c;
+		gCrashCount++;
+		}
+	NKern::FMSignal(&gLock);
+	Kern::SemaphoreSignal(*gGoSem);
+	}
+
+extern "C" {
+
+// Starts or stops the crash reports (kernel.WatchCrashes).
+int gk_crash_watch(int aOn)
+	{
+	TInt r = aOn ? EnsureEventHandler() : KErrNone;
+	if (r == KErrNone)
+		gCrashWatch = aOn;
+	return r;
+	}
+
+// Takes the oldest report into aOut (the layout of TCrash up to iName, then the name): its size, or 0.
+int gk_crash_next(void* aOut, int aMax, unsigned* aLost)
+	{
+	NKern::FMWait(&gLock);
+	if (!gCrashCount)
+		{
+		NKern::FMSignal(&gLock);
+		return 0;
+		}
+	TCrash& c = gCrashes[gCrashHead];
+	TInt fixed = _FOFF(TCrash, iName);
+	TInt n = fixed + c.iName.Length();
+	if (n > aMax)
+		n = aMax;
+	memcpy(aOut, &c, fixed < n ? fixed : n);
+	if (n > fixed)
+		memcpy((TUint8*)aOut + fixed, c.iName.Ptr(), n - fixed);
+	*aLost = gCrashLost;
+	gCrashHead = (gCrashHead + 1) % KCrashRing;
+	gCrashCount--;
+	NKern::FMSignal(&gLock);
+	return n;
+	}
+
+} // extern "C"
+
+// ---- BTrace capture (kernel.Trace*) ----
+// TraceHandler is put in front of the kernel's BTrace handler (and chains to it). It runs in any context: thread,
+// IDFC, interrupt, inside the scheduler. So it allocates nothing, takes no lock but the interrupt lock, and never
+// wakes anyone: Go drains the ring on a timer (kernel.TraceRead). Each record is rebuilt in the format of the kernel's
+// trace buffer with a timestamp (NKern::FastCounter) and put whole into a ring of words, or counted as dropped.
+static TUint32* gTrRing;             // a power of two words
+static TUint32 gTrWords;
+static volatile TUint32 gTrHead, gTrTail;   // free-running word counts (head: handler, tail: Go)
+static TUint32 gTrRecords, gTrDropped;
+static volatile TInt gTrRunning;     // read and written under the interrupt lock
+static TUint32 gTrMask;
+static TInt gTrOldFilter[32];
+static BTrace::THandler gTrOldHandler;
+static BTrace::TControlFunction gTrOldControl;
+static TBool gTrInstalled;           // our handler is in the chain (it stays once installed: see TraceStop)
+
+static TBool TraceHandler(TUint32 aHeader, TUint32 aHeader2, const TUint32 aContext, const TUint32 a1,
+	const TUint32 a2, const TUint32 a3, const TUint32 aExtra, const TUint32 aPc)
+	{
+	TBool r = gTrOldHandler ? gTrOldHandler(aHeader, aHeader2, aContext, a1, a2, a3, aExtra, aPc) : ETrue;
+	TUint category = (aHeader >> (BTrace::ECategoryIndex * 8)) & 0xff;
+	if (!gTrRunning || category >= 32 || !(gTrMask & (1u << category)))
+		return r;
+	TUint32 rec[72];
+	aHeader += 4;                                                   // size + the timestamp word
+	aHeader |= (TUint32)BTrace::ETimestampPresent << (BTrace::EFlagsIndex * 8);
+	TInt words = ((aHeader & 0xff) + 3) >> 2;
+	if (words > 64)
+		{
+		words = 64;
+		aHeader = (aHeader & ~0xffu) | (64 * 4);
+		aHeader |= (TUint32)BTrace::ERecordTruncated << (BTrace::EFlagsIndex * 8);
+		}
+	TUint flags = (aHeader >> (BTrace::EFlagsIndex * 8)) & 0xff;
+	TInt n = 0;
+	rec[n++] = aHeader;
+	if (flags & BTrace::EHeader2Present)
+		rec[n++] = aHeader2;
+	TInt stamp = n++;
+	if (flags & BTrace::EContextIdPresent)
+		rec[n++] = aContext;
+	if (flags & BTrace::EPcPresent)
+		rec[n++] = aPc;
+	if (flags & BTrace::EExtraPresent)
+		rec[n++] = aExtra;
+	// The data: a1, a2, then either a3 itself (exactly one word left) or the words a3 points to.
+	if (n < words)
+		rec[n++] = a1;
+	if (n < words)
+		rec[n++] = a2;
+	if (n == words - 1)
+		rec[n++] = a3;
+	else
+		for (const TUint32* p = (const TUint32*)a3; n < words; )
+			rec[n++] = *p++;
+	TInt irq = NKern::DisableAllInterrupts();
+	if (gTrRunning)
+		{
+		rec[stamp] = NKern::FastCounter();          // under the lock: records in the ring are in time order
+		if (gTrWords - (gTrHead - gTrTail) < (TUint32)n)
+			gTrDropped++;
+		else
+			{
+			for (TInt i = 0; i < n; i++)
+				gTrRing[(gTrHead + i) & (gTrWords - 1)] = rec[i];
+			gTrHead += n;
+			gTrRecords++;
+			}
+		}
+	NKern::RestoreInterrupts(irq);
+	return r;
+	}
+
+extern "C" {
+
+// Starts a capture of the categories in aMask with a ring of aRingWords (a power of two, 1K..1M words). Go thread.
+int gk_trace_start(unsigned aMask, int aRingWords)
+	{
+	if (gTrRunning)
+		return KErrInUse;
+	if (!aMask || aRingWords < 1024 || aRingWords > (1 << 20) || (aRingWords & (aRingWords - 1)))
+		return KErrArgument;
+	Kern::Free(gTrRing);                  // the ring of the last capture (kept for its last reads)
+	gTrRing = (TUint32*)Kern::Alloc(aRingWords * 4);
+	if (!gTrRing)
+		return KErrNoMemory;
+	gTrWords = aRingWords;
+	gTrHead = gTrTail = gTrRecords = gTrDropped = 0;
+	gTrMask = aMask;
+	if (!gTrInstalled)
+		{
+		// SetHandlers sets both the handler and the control function: install ours, then put the old control back.
+		BTrace::THandler h;
+		BTrace::TControlFunction c;
+		BTrace::SetHandlers(&TraceHandler, NULL, gTrOldHandler, gTrOldControl);
+		BTrace::SetHandlers(&TraceHandler, gTrOldControl, h, c);
+		gTrInstalled = ETrue;
+		}
+	TInt irq = NKern::DisableAllInterrupts();
+	gTrRunning = 1;
+	NKern::RestoreInterrupts(irq);
+	for (TUint cat = 0; cat < 32; cat++)
+		gTrOldFilter[cat] = (aMask & (1u << cat)) ? BTrace::SetFilter(cat, 1) : KErrNotSupported;
+	for (TUint cat = 0; cat < 32; cat++)   // the state now: names of threads and processes, ...
+		if (aMask & (1u << cat))
+			BTrace::Prime(cat);
+	return KErrNone;
+	}
+
+// Copies whole records from the ring into aDst (at most aMax words): the number of words. Go thread.
+int gk_trace_read(unsigned* aDst, int aMax)
+	{
+	if (!gTrRing)
+		return 0;
+	TUint32 head;
+	TInt irq = NKern::DisableAllInterrupts();
+	head = gTrHead;
+	NKern::RestoreInterrupts(irq);
+	TUint32 tail = gTrTail, mask = gTrWords - 1;
+	TInt n = 0;
+	while (tail != head)
+		{
+		TUint32 w = (((gTrRing[tail & mask] & 0xff) + 3) >> 2);
+		if (!w)
+			w = 1;
+		if (n + (TInt)w > aMax)
+			break;
+		for (TUint32 i = 0; i < w; i++)
+			aDst[n + i] = gTrRing[(tail + i) & mask];
+		n += w;
+		tail += w;
+		}
+	irq = NKern::DisableAllInterrupts();
+	gTrTail = tail;
+	NKern::RestoreInterrupts(irq);
+	return n;
+	}
+
+// Stops the capture: the categories' filters as they were, no more records. Our handler stays in the chain (another
+// handler may have been put in front of it since, and chains to it); stopped, it only passes records on.
+void gk_trace_stop(void)
+	{
+	if (!gTrRunning)
+		return;
+	for (TUint cat = 0; cat < 32; cat++)
+		if ((gTrMask & (1u << cat)) && gTrOldFilter[cat] >= 0)
+			BTrace::SetFilter(cat, gTrOldFilter[cat]);
+	TInt irq = NKern::DisableAllInterrupts();
+	gTrRunning = 0;
+	NKern::RestoreInterrupts(irq);
+	}
+
+// Records put, records dropped (ring full), words waiting, fast counter frequency.
+void gk_trace_status(unsigned* aRecords, unsigned* aDropped, unsigned* aQueued, unsigned* aHz)
+	{
+	TInt irq = NKern::DisableAllInterrupts();
+	*aRecords = gTrRecords;
+	*aDropped = gTrDropped;
+	*aQueued = gTrHead - gTrTail;
+	NKern::RestoreInterrupts(irq);
+	*aHz = NKern::FastCounterFrequency();
 	}
 
 } // extern "C"

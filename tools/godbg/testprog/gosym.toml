@@ -1,0 +1,9 @@
+# The program godbg's test debugs (../README.md): a loop that calls work() every 300 ms. debug = true: a
+# build/gdbtest.debug.elf for gdb on the PC.
+name = "gdbtest"
+uid3 = "0xe5800ad7"
+compiler = "tinygo-native"
+capabilities = []
+console = false
+debug = true
+version = "1.0.0"

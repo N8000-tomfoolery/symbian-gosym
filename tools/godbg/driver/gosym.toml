@@ -1,0 +1,8 @@
+# godbg.ldd: the kernel side of godbg (../), a gdb server for the phone: parks threads of the debugged process at
+# their exceptions, their registers, memory, breakpoints. Every function needs a caller with AllFiles. README.md in ../.
+name = "godbg"
+uid3 = "0xe5800ad5"
+kind = "ldd"
+compiler = "tinygo-native"
+kheap_kb = 1024
+version = "1.0.0"

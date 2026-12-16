@@ -1,0 +1,8 @@
+# gotrace.ldd: the kernel side of gotrace (../): BTrace capture (gosym/symbian/kernel Trace*) and its analysis in Go,
+# in the kernel: CPU time and switches per thread, interrupt and IDFC time. Needs ReadDeviceData. README.md in ../.
+name = "gotrace"
+uid3 = "0xe5800adb"
+kind = "ldd"
+compiler = "tinygo-native"
+kheap_kb = 4096
+version = "1.0.0"

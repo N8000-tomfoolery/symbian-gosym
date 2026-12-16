@@ -1,0 +1,8 @@
+# testcrash: crashes on purpose (a write to address 8 in C code: a data abort, KERN-EXEC 3), for gocrash's test.
+name = "testcrash"
+uid3 = "0xe5800ada"
+compiler = "tinygo-native"
+capabilities = []
+console = false
+sources = ["symbian/crash.cpp"]
+version = "1.0.0"

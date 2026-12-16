@@ -13,9 +13,29 @@ unsigned int gk_wakeups(void);
 unsigned int gk_next(int *fn, int *inlen, int *outmax, int *source, unsigned int *caps);
 int gk_hal(int group);
 int gk_require(int source, int fn, unsigned int mask);
+int gk_handle_args(int source, int fn, const unsigned char *types, int n);
+void gk_release(unsigned int obj);
+int gk_dbg_attach(unsigned int thread, unsigned int process);
+void gk_dbg_detach(void);
+unsigned int gk_dbg_next_stop(unsigned int *regs, int *exc, unsigned int *fault);
+int gk_dbg_set_regs(unsigned int token, const unsigned int *regs);
+int gk_dbg_resume(unsigned int token, int pass);
+int gk_dbg_read(unsigned int addr, void *dst, int n);
+int gk_dbg_write(unsigned int addr, const void *src, int n);
+int gk_dbg_break(unsigned int addr, int size, unsigned int value);
+int gk_dbg_unbreak(unsigned int addr);
+int gk_crash_watch(int on);
+int gk_crash_next(void *out, int max, unsigned int *lost);
+int gk_trace_start(unsigned int mask, int words);
+int gk_trace_read(unsigned int *dst, int max);
+void gk_trace_stop(void);
+void gk_trace_status(unsigned int *records, unsigned int *dropped, unsigned int *queued, unsigned int *hz);
 int gk_safe_read(unsigned int addr, void *dst, int n);
 int gk_rom_patch(unsigned int addr, const void *src, int n);
 int gk_rom_restore(unsigned int addr);
+int gk_kernel_write(unsigned int addr, const void *old, const void *nw, int n);
+void gk_rom_range(unsigned int *base, unsigned int *size);
+unsigned int gk_superpage(void);
 void gk_read_in(unsigned int req, void *dst, int n);
 void gk_complete(unsigned int req, const void *out, int n, int result);
 int gk_watch(unsigned int mask);
@@ -117,4 +137,105 @@ func romRestore(addr uint32) int { return int(C.gk_rom_restore(C.uint(addr))) }
 
 func setRequired(source, fn int, mask uint32) int {
 	return int(C.gk_require(C.int(source), C.int(fn), C.uint(mask)))
+}
+
+func kernelWrite(addr uint32, old, new []byte) int {
+	return int(C.gk_kernel_write(C.uint(addr), unsafe.Pointer(&old[0]), unsafe.Pointer(&new[0]), C.int(len(new))))
+}
+
+func romRange() (uint32, uint32) {
+	var b, s C.uint
+	C.gk_rom_range(&b, &s)
+	return uint32(b), uint32(s)
+}
+
+func superPage() uint32 { return uint32(C.gk_superpage()) }
+
+func handleArgs(source, fn int, types []byte) int {
+	var p *C.uchar
+	if len(types) > 0 {
+		p = (*C.uchar)(unsafe.Pointer(&types[0]))
+	}
+	return int(C.gk_handle_args(C.int(source), C.int(fn), p, C.int(len(types))))
+}
+
+func release(obj uint32) { C.gk_release(C.uint(obj)) }
+
+func dbgAttach(thread, process uint32) int {
+	return int(C.gk_dbg_attach(C.uint(thread), C.uint(process)))
+}
+
+func dbgDetach() { C.gk_dbg_detach() }
+
+func dbgNextStop() (DebugStop, bool) {
+	var s DebugStop
+	var exc C.int
+	var fault C.uint
+	tok := C.gk_dbg_next_stop((*C.uint)(unsafe.Pointer(&s.Regs[0])), &exc, &fault)
+	if tok == 0 {
+		return s, false
+	}
+	s.Token, s.Exc, s.Fault = uint32(tok), int(exc), uint32(fault)
+	return s, true
+}
+
+func dbgSetRegs(tok uint32, regs [17]uint32) int {
+	return int(C.gk_dbg_set_regs(C.uint(tok), (*C.uint)(unsafe.Pointer(&regs[0]))))
+}
+
+func dbgResume(tok uint32, pass bool) int {
+	p := 0
+	if pass {
+		p = 1
+	}
+	return int(C.gk_dbg_resume(C.uint(tok), C.int(p)))
+}
+
+func dbgRead(addr uint32, b []byte) int {
+	return int(C.gk_dbg_read(C.uint(addr), unsafe.Pointer(&b[0]), C.int(len(b))))
+}
+
+func dbgWrite(addr uint32, b []byte) int {
+	return int(C.gk_dbg_write(C.uint(addr), unsafe.Pointer(&b[0]), C.int(len(b))))
+}
+
+func dbgBreak(addr uint32, size int, value uint32) int {
+	return int(C.gk_dbg_break(C.uint(addr), C.int(size), C.uint(value)))
+}
+
+func dbgUnbreak(addr uint32) int { return int(C.gk_dbg_unbreak(C.uint(addr))) }
+
+func crashWatch(on bool) int {
+	v := 0
+	if on {
+		v = 1
+	}
+	return int(C.gk_crash_watch(C.int(v)))
+}
+
+func crashNext() ([]byte, uint32) {
+	b := make([]byte, crashFixed+128)
+	var lost C.uint
+	n := int(C.gk_crash_next(unsafe.Pointer(&b[0]), C.int(len(b)), &lost))
+	if n < crashFixed {
+		return nil, 0
+	}
+	return b[:n], uint32(lost)
+}
+
+func traceStart(mask uint32, words int) int { return int(C.gk_trace_start(C.uint(mask), C.int(words))) }
+
+func traceRead(buf []uint32) int {
+	if len(buf) == 0 {
+		return 0
+	}
+	return int(C.gk_trace_read((*C.uint)(unsafe.Pointer(&buf[0])), C.int(len(buf))))
+}
+
+func traceStop() { C.gk_trace_stop() }
+
+func traceStatus() (uint32, uint32, uint32, uint32) {
+	var r, d, q, hz C.uint
+	C.gk_trace_status(&r, &d, &q, &hz)
+	return uint32(r), uint32(d), uint32(q), uint32(hz)
 }

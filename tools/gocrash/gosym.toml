@@ -1,0 +1,8 @@
+# gocrash: prints and saves the crash reports of gocrash.ldd (driver/): registers, the code segment of the pc (ROM
+# files by name), code and stack. README.md.
+name = "gocrash"
+uid3 = "0xe5800ad9"
+compiler = "tinygo-native"
+capabilities = ["ReadDeviceData"]
+console = true
+version = "1.0.0"
