@@ -1,0 +1,8 @@
+# gosym project file (../../README.md, section "Kernel drivers"). kind = "kext": a kernel extension. The kernel starts
+# it at boot from the ROM's extension chain; it is also a driver that clients open (../gokern/client: "bootlog").
+name = "gobootlog"
+uid3 = "0xe5800ad2"
+kind = "kext"
+compiler = "tinygo-native"
+kheap_kb = 1024
+version = "1.0.0"

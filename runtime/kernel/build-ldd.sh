@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # gosym kernel drivers: link TinyGo's object and runtime/kernel/kglue.cpp into NAME.ldd (README "Kernel drivers").
-#   build-ldd.sh NAME UID3 NATIVE_DIR OUT_DIR
+#   build-ldd.sh NAME UID3 NATIVE_DIR OUT_DIR [ldd|kext]
 # NATIVE_DIR has app.o (TinyGo + llc, svc rewritten), gosym-config.h, and the assembly sources asm_arm.S,
 # task_stack_arm.S, native_svc.S. The result is OUT_DIR/NAME.ldd.
 #
@@ -9,7 +9,10 @@
 # variant.mmh, so it gets the device's kernel driver ABI (kabi.mmh: __KERNEL_ABI_92__ for the 5800 profile).
 # Needs QEMBIAN (the qembian checkout). udeb only: the epocroot has ksrt_gcce.lib for udeb.
 set -euo pipefail
-NAME=$1 UID3=$2 NATIVE=$3 OUT=$4
+NAME=$1 UID3=$2 NATIVE=$3 OUT=$4 KIND=${5:-ldd}
+# kext: gosym-config.h defines GOSYM_KEXT (kglue.cpp then has an extension entry point too). The file is also copied
+# to the name qembian's ROM build takes a stand-in from (epoc32/release/armv5/udeb/_<baseport>_NAME.ldd): a stand-in
+# with baseport = true and kind = "kext-ldd" in the device model puts it into the ROM's extension chain.
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 if [ -z "${SYBORG_IN_CONTAINER:-}" ]; then
@@ -49,7 +52,7 @@ epocallowdlldata			// Go's globals: kernel code segments get their data from the
 EOF
   export PODMAN_NO_KEEPID=${PODMAN_NO_KEEPID:-1}
   "$QEMBIAN/scripts/in-container.sh" "/work/build/gosymk/$NAME/build-ldd.sh" "$NAME" "$UID3" "/work/build/gosymk/$NAME" \
-    "/work/build/gosymk/$NAME/out"
+    "/work/build/gosymk/$NAME/out" "$KIND"
   mkdir -p "$OUT"
   cp "$STAGE/out/$NAME.ldd" "$OUT/$NAME.ldd"
   [ -f "$STAGE/out/$NAME.ldd.map" ] && cp "$STAGE/out/$NAME.ldd.map" "$OUT/"
@@ -88,4 +91,5 @@ if grep -q -E '<error|: error|undefined reference' "$LOG"; then
 fi
 mkdir -p "$OUT"
 cp "$REL/$NAME.ldd" "$OUT/$NAME.ldd"
+if [ "$KIND" = kext ]; then cp "$REL/$NAME.ldd" "$REL/_${BP}_$NAME.ldd"; fi
 cp "$REL/$NAME.ldd.map" "$OUT/" 2>/dev/null || true

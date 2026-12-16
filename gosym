@@ -132,19 +132,21 @@ load() {
     [ "$BACKEND" = native ] || die "ui = true needs compiler = \"tinygo-native\""
     CONSOLE=false   # the app has a window, no console
   fi
-  # kind = "ldd": the program is a kernel driver (README "Kernel drivers"; runtime/kernel/). KHEAP_KB: its Go heap, one
-  # block from the kernel heap; KGSTACK_KB: the stack of each goroutine (inside that heap).
-  KIND=$(cfg kind exe)
+  # kind = "ldd": the program is a kernel driver; "kext": a kernel extension in the ROM that is also a driver (README
+  # "Kernel drivers"; runtime/kernel/). KHEAP_KB: its Go heap, one block from the kernel heap; KGSTACK_KB: the stack
+  # of each goroutine (inside that heap).
+  KIND=$(cfg kind exe); KERNEL=false
   case $KIND in
     exe) ;;
-    ldd)
+    ldd|kext)
+      KERNEL=true
       [ "$BACKEND" = native ] || die "kind = \"ldd\" needs compiler = \"tinygo-native\""
       [ "$UI" = false ] || die "kind = \"ldd\" has no UI"
       [ -z "$XSRC$XLIBS" ] || die "kind = \"ldd\": sources and libraries are not supported yet"
       KHEAP_KB=$(cfg kheap_kb 2048); KGSTACK_KB=$(cfg kgstack_kb 16); KPRIORITY=$(cfg kpriority 12)
       HTTP_MODE=go   # no system HTTP in the kernel
       [[ $KHEAP_KB =~ ^[0-9]+$ && $KGSTACK_KB =~ ^[0-9]+$ && $KPRIORITY =~ ^[0-9]+$ && $KPRIORITY -ge 1 && $KPRIORITY -le 31 ]] || die "kheap_kb, kgstack_kb must be numbers, kpriority 1..31";;
-    *) die "kind must be exe or ldd (got '$KIND')";;
+    *) die "kind must be exe, ldd or kext (got '$KIND')";;
   esac
   B=$P/build/gosym; S=$B/sym
 }
@@ -308,7 +310,7 @@ go_to_native() {
   fi
   local tags=(-tags gosym_native) nethttp=$NETHTTP
   local kflags=()
-  if [ "$KIND" = ldd ]; then tags=(-tags gosym_native,gosym_kernel); kflags=(-stack-size=${KGSTACK_KB}KB); fi
+  if [ "$KERNEL" = true ]; then tags=(-tags gosym_native,gosym_kernel); kflags=(-stack-size=${KGSTACK_KB}KB); fi
   if [ "$SYSHTTP" = true ]; then
     tags=(-tags gosym_native,gosym_syshttp)
     [ "$NETHTTP" = go ] || say "http = \"system\": building with Go's own net/http (nethttp = \"go\")"
@@ -328,7 +330,7 @@ go_to_native() {
     "$n/new/app.ll" > "$n/app-sym.ll.new"
   ! grep -q '"svc #0"' "$n/app-sym.ll.new" || die "an svc #0 in an unknown form is left in the IR"
   # A kernel driver: main hidden, so that elf2e32 does not export it.
-  if [ "$KIND" = ldd ]; then
+  if [ "$KERNEL" = true ]; then
     sed -i -E 's/^define (.*) @main\(/define hidden \1 @main(/' "$n/app-sym.ll.new"
     grep -q '^define hidden .* @main(' "$n/app-sym.ll.new" || die "main not found in the IR"
   fi
@@ -344,7 +346,7 @@ go_to_native() {
   fi
   rm -rf "$n/new" "$n/app-sym.ll.new"
   [ "$CMD" = compile ] && return   # the rest needs GCCE
-  if [ "$KIND" = ldd ]; then kernel_sources; return; fi
+  if [ "$KERNEL" = true ]; then kernel_sources; return; fi
   # TinyGo's ARM assembly (goroutine switch, stack scan, longjmp) and the svc stub, assembled with GCCE.
   toolchain
   ts=$tg/share/tinygo/src
@@ -599,6 +601,7 @@ kernel_sources() {
 #define GOSYM_KDRV_NAME "$NAME"
 #define GOSYM_KHEAP_KB $KHEAP_KB
 #define GOSYM_KPRIORITY $KPRIORITY
+$([ "$KIND" = kext ] && echo "#define GOSYM_KEXT 1")
 EOF
   put "$n/gosym-config.h.new" "$n/gosym-config.h"; rm -f "$n/gosym-config.h.new"
 }
@@ -607,7 +610,7 @@ kernel_build() {
     || die "kind = \"ldd\" builds with qembian's kernel SDK: set QEMBIAN (README \"Kernel drivers\")"
   local t=$(now) pod=()
   command -v podman >/dev/null || pod=(nix shell nixpkgs#podman -c)
-  "${pod[@]}" env QEMBIAN="$QEMBIAN" "$G/runtime/kernel/build-ldd.sh" "$NAME" "$UID3" "$B/native" "$P/build" >/dev/null \
+  "${pod[@]}" env QEMBIAN="$QEMBIAN" "$G/runtime/kernel/build-ldd.sh" "$NAME" "$UID3" "$B/native" "$P/build" "$KIND" >/dev/null \
     || die "the driver did not build (log: $QEMBIAN/build/logs/gosymk-$NAME.log)"
   say "built $P/build/$NAME.ldd ($(( $(stat -c %s "$P/build/$NAME.ldd") / 1024 )) KB) in $(( $(now) - t )) s"
 }
@@ -631,7 +634,7 @@ symdev_env() {
 }
 build() {
   load
-  if [ "$KIND" = ldd ]; then go_to_native; kernel_build; return; fi
+  if [ "$KERNEL" = true ]; then go_to_native; kernel_build; return; fi
   if [ "$BACKEND" = native ]; then go_to_native; else go_to_wasm; wasm_to_c; runtime_files; fi
   symdev_project; symdev_env
   local t=$(now)
@@ -778,7 +781,7 @@ tinygoroot() {
 }
 package() {
   load
-  [ "$KIND" = ldd ] && die "kind = \"ldd\": no package yet (a driver needs capability All: sign with a CA the phone trusts; README \"Kernel drivers\")"
+  [ "$KERNEL" = true ] && die "kind = \"$KIND\": no package yet (a driver needs capability All: sign with a CA the phone trusts; README \"Kernel drivers\")"
   build
   (cd "$S" && env -u LD_LIBRARY_PATH symdev package --offline)
   local sis; sis=$(ls "$S/build/"*.sisx | head -1) || die "symdev made no .sisx"
@@ -819,7 +822,7 @@ ensure_session() {
 }
 run() {
   load
-  [ "$KIND" = ldd ] && die "kind = \"ldd\": a driver does not run by itself; gosym install $DIR, then run its client"
+  [ "$KERNEL" = true ] && die "kind = \"$KIND\": a driver does not run by itself; gosym install $DIR, then run its client"
   # An Avkon app started as a plain process (sydb run) dies in CAknAppUi::BaseConstructL (USER 23 from C:,
   # KERN-EXEC 3 from E:; qembian 2026-12-15, DESIGN-UI.md). Through the app launcher it works.
   [ "$UI" = true ] && die "ui = true: an app starts through the app launcher: gosym install $DIR, then sydb launch $UID3"
@@ -913,8 +916,8 @@ for k, v in json.loads(s).items():
 }
 install() {
   load
-  if [ "$KIND" = ldd ]; then
-    # A driver never unloads (its Go thread runs its code): a new build takes effect after the phone restarts.
+  if [ "$KERNEL" = true ]; then
+    # A driver never unloads (a kext pushed to C: runs as a plain driver; as an extension it must be in the ROM) (its Go thread runs its code): a new build takes effect after the phone restarts.
     build; ensure_session
     sydb push "$P/build/$NAME.ldd" "C:\\sys\\bin\\$NAME.ldd" | tail -1
     say "pushed $NAME.ldd to C:\\sys\\bin; a client loads it (User::LoadLogicalDevice); a loaded one stays until the phone restarts"

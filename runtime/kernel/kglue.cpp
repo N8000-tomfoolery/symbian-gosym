@@ -1,11 +1,13 @@
-// gosym kernel drivers: the kernel side of a Go program built as a logical device driver (gosym.toml kind = "ldd").
+// gosym kernel drivers: the kernel side of a Go program built as a logical device driver (gosym.toml kind = "ldd"),
+// or as a kernel extension that is also such a driver (kind = "kext": GOSYM_KEXT, the entry points at the end).
 //
 // TinyGo compiles the Go program exactly as for the native backend (linux/arm, GOARM=5, soft float, tasks
 // scheduler, gosym's patched runtime). This file replaces native.c and Open C: it gives TinyGo's runtime its few
 // libc functions and Linux system calls on top of the Symbian kernel API (Kern::, NKern::), and it is the LDD:
 //
 //   client thread                          kernel                                   Go thread "<name>-go"
-//   RGoKern::Call ---- DoControl ---->  DGoKernChannel::Request (client context)
+//   RGoKern::Call ---- DoControl ---->  DGoKernChannel::Request --+
+//   UserSvr::HalFunction ------------>  HalHandler ----------------+-> CallGo (caller context)
 //                                        copy input, queue TGoReq, signal ----->  gs_idle_wait wakes
 //                                        wait on the request's fast semaphore      kernel.Next() takes it,
 //                                                                <---- signal ---- kernel.Request.Reply
@@ -15,8 +17,11 @@
 // - Go runs only in its own supervisor thread, created when the driver is installed. Goroutines are TinyGo tasks
 //   inside that thread; their stacks are objects in the Go heap. The heap is one block from the kernel heap,
 //   allocated once at start (GOSYM_KHEAP_KB).
-// - Go never touches user memory: the client's own thread copies input in and output out (Kern::KUDesGet/Put).
-// - No Go in interrupts, DFCs or other threads. Other contexts hand work over with a semaphore signal.
+// - Go never touches user memory: the caller's own thread copies input in and output out (Kern::ThreadDesRead/Write,
+//   which fail with KErrBadDescriptor instead of panicking, so the whole call can run in a critical section).
+// - No Go in interrupts, DFCs or other threads. Other contexts hand work over with a semaphore signal (kernel events).
+// - Kernel calls that can take an exception run on the Go thread's supervisor stack (OnSys): the abort handler faults
+//   the kernel when sp is outside it, and goroutine stacks are in the Go heap.
 // - The Go thread stays in a critical section for its life. A client waits in a critical section too, so it cannot
 //   die while the Go thread holds its request.
 // - A Go panic or the end of main ends the Go thread (Kern::Exit), never the phone: TinyGo checks nil pointers and
@@ -25,7 +30,12 @@
 //
 // Kernel API used: only exports that Nokia's 9.4 ekern.exe (5800 v60.0.003) has too, checked by ordinal (README
 // "Kernel drivers"). No __e32_atomic_* (Symbian^3 only): also not through inline header functions such as DObject::Open.
+// Capability checks of callers without diagnostic text (Kern::DoCurrentThreadHasCapability(TCapability), ord 327).
+#define __REMOVE_PLATSEC_DIAGNOSTIC_STRINGS__
 #include <kernel/kern_priv.h>
+#include <kernel/cache.h>
+#include <e32rom.h>              // TRomHeader, TRomImageHeader (FillEhdr: an extension in ROM)
+#include <platform.h>            // Epoc::RomHeader, the shadow pages
 #include "gosym-config.h"   // GOSYM_KDRV_NAME ("name"), GOSYM_KHEAP_KB, GOSYM_KPRIORITY (gosym.toml)
 #include "gokern.h"
 
@@ -33,7 +43,7 @@
 #define GOSYM_KHEAP_KB 2048
 #endif
 #ifndef GOSYM_KSTACK_KB
-#define GOSYM_KSTACK_KB 8
+#define GOSYM_KSTACK_KB 16   // the Go thread's supervisor stack: the scheduler (top KSchedReserve) and OnSys calls
 #endif
 #ifndef GOSYM_KPRIORITY
 #define GOSYM_KPRIORITY 12   // absolute; = a foreground app's normal thread (system servers: 21). Not above the UI
@@ -51,6 +61,8 @@ struct TGoReq
 	TGoReq* iNext;
 	TInt iState;            // 0 queued, 1 taken by Go
 	TInt iFunction;
+	TInt iSource;           // 0 channel DoControl, 1 HAL function
+	TUint32 iCaps;          // the caller's capabilities, bit per TCapability
 	TUint8* iIn;
 	TInt iInLen;
 	TUint8* iOut;
@@ -67,6 +79,11 @@ static volatile TInt gState;       // 0 starting, 1 running, 2 ended
 static volatile TInt gExitCode;
 static DThread* gGoThread;
 static volatile TUint gWakeups;
+
+// The Go thread's supervisor stack (OnSys, below): sp near its top at GoThread entry, and the sp for OnSys calls.
+const TInt KSchedReserve = 6 * 1024;
+static TLinAddr gSysTop;
+extern "C" { TLinAddr gk_tramp_sp; }         // gSysTop - KSchedReserve, 8-byte aligned (also read by gk_call_on_stack)
 
 static void Log8(const TDesC8& aMsg)
 	{
@@ -216,7 +233,7 @@ int gk_free_ram(void) { return Kern::FreeRamInBytes(); }
 unsigned gk_wakeups(void) { return gWakeups; }
 
 // Takes the oldest queued request: returns its handle and fills in its numbers, or returns 0.
-unsigned gk_next(int* aFunction, int* aInLen, int* aOutMax)
+unsigned gk_next(int* aFunction, int* aInLen, int* aOutMax, int* aSource, unsigned* aCaps)
 	{
 	NKern::FMWait(&gLock);
 	TGoReq* r = gReqs;
@@ -228,6 +245,8 @@ unsigned gk_next(int* aFunction, int* aInLen, int* aOutMax)
 		*aFunction = r->iFunction;
 		*aInLen = r->iInLen;
 		*aOutMax = r->iOutMax;
+		*aSource = r->iSource;
+		*aCaps = r->iCaps;
 		}
 	NKern::FMSignal(&gLock);
 	return (unsigned)r;
@@ -480,7 +499,28 @@ static TInt FillEhdr()
 		Kern::CodeSegGetMemoryInfo(*seg, mi, &Kern::CurrentProcess());
 	Kern::EndAccessCode();
 	if (!seg)
-		return KErrNotFound;
+		{
+		// A kernel extension in ROM has no code segment at boot (CodeSegFromAddress gives NULL [verified in qembian]):
+		// find this image in the ROM's extension chain and take its data and bss from the TRomImageHeader.
+		const TRomHeader& rh = Epoc::RomHeader();
+		TLinAddr me = (TLinAddr)&FillEhdr, ent = rh.iExtensionFile;
+		for (TInt n = 0; ent && n < 512 && !seg; n++)
+			{
+			const TRomImageHeader* h = (const TRomImageHeader*)((const TRomEntry*)ent)->iAddressLin;
+			if (me >= h->iCodeAddress && me < h->iCodeAddress + (TUint32)h->iCodeSize)
+				{
+				mi.iCodeBase = h->iCodeAddress;
+				mi.iCodeSize = h->iCodeSize;
+				mi.iInitialisedDataBase = h->iDataBssLinearBase;
+				mi.iInitialisedDataSize = h->iDataSize;
+				mi.iUninitialisedDataSize = h->iBssSize;
+				seg = (DCodeSeg*)1;          // found (not used as a pointer)
+				}
+			ent = h->iNextExtension;
+			}
+		if (!seg)
+			return KErrNotFound;
+		}
 	fake_elf* e = &__ehdr_start;
 	memclr(e, sizeof *e);
 	e->h.magic = 0x464c457f; e->h.cls = 1;
@@ -496,6 +536,9 @@ static TInt FillEhdr()
 static TInt GoThread(TAny*)
 	{
 	NKern::ThreadEnterCS();
+	TUint32 marker;
+	gSysTop = (TLinAddr)&marker;
+	gk_tramp_sp = (gSysTop - KSchedReserve) & ~7u;
 	TInt r = FillEhdr();
 	if (r != KErrNone)
 		{
@@ -534,23 +577,244 @@ static TInt StartGo()
 	return KErrNone;
 	}
 
+// Capabilities a caller needs per function (kernel.Require): [0] channel calls, [1] HAL functions; functions 0..63.
+const TInt KReqFunctions = 64;
+static TUint32 gRequired[2][KReqFunctions];
+
+// ---- calls into Go: channel DoControl and HAL functions (the same contract, runtime/kernel/gokern.h) ----
+// Runs in the caller's thread, all of it in a critical section (the caller cannot die while Go holds req, which is
+// on this stack). The user descriptors are read and written with Kern::ThreadDesRead/ThreadDesWrite: they return
+// KErrBadDescriptor instead of panicking the caller, so they are allowed in a critical section and nothing leaks.
+static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
+	{
+	if (gState == 2)
+		return KErrDied;
+	DThread* me = &Kern::CurrentThread();
+	TInt inLen = 0, outMax = 0;
+	if (a1)
+		{
+		inLen = Kern::ThreadGetDesLength(me, a1);
+		if (inLen < 0)
+			return inLen;                  // KErrBadDescriptor
+		if (inLen > KGoKernMaxIn)
+			return KErrTooBig;
+		}
+	if (a2)
+		{
+		outMax = Kern::ThreadGetDesMaxLength(me, a2);
+		if (outMax < 0)
+			return outMax;
+		if (outMax > KGoKernMaxIn)
+			outMax = KGoKernMaxIn;
+		}
+	// The capabilities the Go program requires for this function (kernel.Require), checked here in the caller's
+	// thread: a caller without them gets KErrPermissionDenied (and a PlatSec diagnostic) and Go never sees the call.
+	TUint32 caps = (aFunction >= 0 && aFunction < KReqFunctions) ? gRequired[aSource][aFunction] : 0;
+	for (TInt c = 0; c < ECapability_Limit; c++)
+		if ((caps & (1u << c)) && !Kern::CurrentThreadHasCapability((TCapability)c))
+			return KErrPermissionDenied;
+	NKern::ThreadEnterCS();
+	TUint8* buf = (TUint8*)Kern::Alloc(inLen + outMax + 1);
+	if (!buf)
+		{
+		NKern::ThreadLeaveCS();
+		return KErrNoMemory;
+		}
+	TInt result = KErrNone;
+	if (a1)
+		{
+		TPtr8 in(buf, inLen);
+		result = Kern::ThreadDesRead(me, a1, in, 0, 0);
+		}
+	if (result == KErrNone)
+		{
+		TGoReq req;
+		req.iNext = NULL;
+		req.iState = 0;
+		req.iFunction = aFunction;
+		req.iSource = aSource;
+		req.iCaps = caps;
+		req.iIn = buf;
+		req.iInLen = inLen;
+		req.iOut = buf + inLen;
+		req.iOutMax = outMax;
+		req.iOutLen = 0;
+		req.iResult = KErrDied;
+		req.iDone.iCount = 0;
+		NKern::FSSetOwner(&req.iDone, NULL);   // NULL: the current thread
+		TBool queued = EFalse;
+		NKern::FMWait(&gLock);
+		if (gState != 2)
+			{
+			TGoReq** pp = &gReqs;
+			while (*pp)
+				pp = &(*pp)->iNext;
+			*pp = &req;
+			queued = ETrue;
+			}
+		NKern::FMSignal(&gLock);
+		if (queued)
+			{
+			Kern::SemaphoreSignal(*gGoSem);
+			NKern::FSWait(&req.iDone);
+			}
+		result = req.iResult;
+		if (a2 && result != KErrDied)
+			{
+			TPtrC8 out(req.iOut, req.iOutLen);
+			TInt w = Kern::ThreadDesWrite(me, a2, out, 0, 0, me);
+			if (w != KErrNone)
+				result = w;
+			}
+		}
+	Kern::Free(buf);
+	NKern::ThreadLeaveCS();
+	return result;
+	}
+
+// HAL: UserSvr::HalFunction(group, function, a1, a2) of a group that the Go program serves (kernel.ServeHAL).
+static TInt HalHandler(TAny*, TInt aFunction, TAny* a1, TAny* a2)
+	{
+	if (aFunction < 0)
+		return KErrNotSupported;
+	return CallGo(aFunction, a1, a2, 1);
+	}
+
+// ---- running kernel code that can take an exception: on the Go thread's own supervisor stack ----
+// The ARM abort handler (nkern/arm/vectors.cia) checks that sp is inside the current thread's supervisor stack before
+// it handles anything; otherwise the kernel faults ("FAULT: Exception"). Goroutines run on stacks in the Go heap, so
+// an exception there is fatal even when the kernel would recover from it: Kern::SafeRead's "magic" instruction on an
+// unmapped address [verified in qembian, 2026-12-16], and a demand-paging fault on paged ROM [inferred: same check].
+// OnSys runs such calls on the lower part of the Go thread's supervisor stack. The upper KSchedReserve bytes belong to
+// the TinyGo scheduler, which waits in tinygo_swapTask while a goroutine runs (one Go thread: no other user).
+extern "C" TInt gk_call_on_stack(TInt (*aFn)(TAny*), TAny* aArg);
+asm(
+	".text\n"
+	".align 2\n"
+	".arm\n"
+	".global gk_call_on_stack\n"
+	".hidden gk_call_on_stack\n"          // not an export of the driver (elf2e32 exports global symbols)
+	".type gk_call_on_stack, %function\n"
+	"gk_call_on_stack:\n"
+	"	stmfd sp!, {r4, lr}\n"
+	"	mov r4, sp\n"                // the goroutine's sp
+	"	ldr r12, =gk_tramp_sp\n"
+	"	ldr sp, [r12]\n"             // the supervisor stack's lower part
+	"	mov r12, r0\n"
+	"	mov r0, r1\n"
+	"	blx r12\n"
+	"	mov sp, r4\n"
+	"	ldmfd sp!, {r4, pc}\n"
+	".ltorg\n");
+
+static TInt OnSys(TInt (*aFn)(TAny*), TAny* aArg)
+	{
+	TLinAddr here = (TLinAddr)&aArg;
+	if (!gk_tramp_sp || (here <= gSysTop && here > gSysTop - GOSYM_KSTACK_KB * 1024))
+		return aFn(aArg);                    // already on the supervisor stack (or before GoThread set it up)
+	return gk_call_on_stack(aFn, aArg);
+	}
+
+struct TMemArgs { TUint iAddr; TUint8* iBuf; TInt iLen; };
+
+// Kern::SafeRead wants word-aligned addresses and a multiple of 4 bytes: read the covering words into a buffer.
+static TInt SafeReadOnSys(TAny* aArgs)
+	{
+	TMemArgs* a = (TMemArgs*)aArgs;
+	TUint start = a->iAddr & ~3u, end = (a->iAddr + a->iLen + 3) & ~3u;
+	TUint8* tmp = (TUint8*)Kern::Alloc(end - start);
+	if (!tmp)
+		return KErrNoMemory;
+	TInt r = Kern::SafeRead((const TAny*)start, tmp, end - start) == NULL ? a->iLen : KErrArgument;
+	if (r > 0)
+		memcpy(a->iBuf, tmp + (a->iAddr - start), a->iLen);
+	Kern::Free(tmp);
+	return r;
+	}
+
+static TInt RomPatchOnSys(TAny* aArgs)
+	{
+	TMemArgs* a = (TMemArgs*)aArgs;
+	TUint page = Kern::RoundToPageSize(1);
+	TUint first = a->iAddr & ~(page - 1), last = (a->iAddr + a->iLen - 1) & ~(page - 1);
+	for (TUint p = first; p <= last; p += page)
+		{
+		TInt r = Epoc::AllocShadowPage(p);
+		if (r != KErrNone && r != KErrAlreadyExists)
+			return r;
+		}
+	TInt r = Epoc::CopyToShadowMemory(a->iAddr, (TLinAddr)a->iBuf, a->iLen);
+	for (TUint p = first; p <= last; p += page)
+		Epoc::FreezeShadowPage(p);
+	Cache::IMB_Range(a->iAddr, a->iLen);
+	return r;
+	}
+
+static TInt RomRestoreOnSys(TAny* aArgs)
+	{
+	TMemArgs* a = (TMemArgs*)aArgs;
+	TUint page = Kern::RoundToPageSize(1);
+	TInt r = Epoc::FreeShadowPage(a->iAddr & ~(page - 1));
+	Cache::IMB_Range(a->iAddr & ~(page - 1), page);
+	return r;
+	}
+
+extern "C" {
+
+// Registers the HAL group for Go (kernel.ServeHAL). Go thread only (in a critical section).
+int gk_hal(int aGroup)
+	{
+	return Kern::AddHalEntry(aGroup, HalHandler, NULL);
+	}
+
+// The capabilities a caller needs for a function (kernel.Require): aSource 0 channel, 1 HAL; aMask bit per TCapability.
+int gk_require(int aSource, int aFunction, unsigned aMask)
+	{
+	if (aSource < 0 || aSource > 1 || aFunction < 0 || aFunction >= KReqFunctions)
+		return KErrArgument;
+	NKern::FMWait(&gLock);
+	gRequired[aSource][aFunction] = aMask;
+	NKern::FMSignal(&gLock);
+	return KErrNone;
+	}
+
+// Reads kernel-visible memory without faulting (kernel.Read): the number of bytes read, or KErrArgument when part of
+// the range is not mapped.
+int gk_safe_read(unsigned aAddr, void* aDst, int aLen)
+	{
+	if (aLen <= 0)
+		return KErrArgument;
+	TMemArgs a = { aAddr, (TUint8*)aDst, aLen };
+	return OnSys(SafeReadOnSys, &a);
+	}
+
+// ROM patching through RAM shadow pages (kernel.PatchROM): shadows every page of [aAddr, aAddr+aLen), copies the
+// bytes in, freezes the pages again and syncs the instruction cache. The change is global (every process sees it)
+// and lasts until RestoreROM or a restart.
+int gk_rom_patch(unsigned aAddr, const void* aSrc, int aLen)
+	{
+	if (aLen <= 0)
+		return KErrArgument;
+	TMemArgs a = { aAddr, (TUint8*)aSrc, aLen };
+	return OnSys(RomPatchOnSys, &a);
+	}
+
+// Gives the ROM page back (drops the shadow page with every patch in it).
+int gk_rom_restore(unsigned aAddr)
+	{
+	TMemArgs a = { aAddr, NULL, 0 };
+	return OnSys(RomRestoreOnSys, &a);
+	}
+
+} // extern "C"
+
 // ---- the logical channel ----
 class DGoKernChannel : public DLogicalChannelBase
 	{
 public:
-	virtual ~DGoKernChannel();
 	virtual TInt DoCreate(TInt aUnit, const TDesC8* anInfo, const TVersion& aVer);
 	virtual TInt Request(TInt aFunction, TAny* a1, TAny* a2);
-private:
-	TUint8* iBuf;          // input + output of the current call; freed with the channel (also when the client dies)
-	TInt iBufSize;
-	volatile TInt iBusy;   // one call at a time per channel
 	};
-
-DGoKernChannel::~DGoKernChannel()
-	{
-	Kern::Free(iBuf);
-	}
 
 TInt DGoKernChannel::DoCreate(TInt, const TDesC8*, const TVersion& aVer)
 	{
@@ -559,92 +823,11 @@ TInt DGoKernChannel::DoCreate(TInt, const TDesC8*, const TVersion& aVer)
 	return KErrNone;
 	}
 
-// Runs in the client's thread. Kern::KUDesGet/Put may panic the client on a bad descriptor, so they run outside a
-// critical section; the buffer belongs to the channel, so nothing leaks then. The wait for Go runs inside one.
 TInt DGoKernChannel::Request(TInt aFunction, TAny* a1, TAny* a2)
 	{
 	if (aFunction < 0 || aFunction == KMaxTInt)
 		return KErrNotSupported;           // DoRequest, DoCancel
-	if (gState == 2)
-		return KErrDied;
-	TInt inLen = 0, inMax = 0, outLen = 0, outMax = 0;
-	if (a1)
-		{
-		Kern::KUDesInfo(*(const TDesC8*)a1, inLen, inMax);
-		if (inLen > KGoKernMaxIn)
-			return KErrTooBig;
-		}
-	if (a2)
-		{
-		Kern::KUDesInfo(*(const TDesC8*)a2, outLen, outMax);
-		if (outMax < 0)
-			return KErrArgument;           // not a modifiable descriptor
-		if (outMax > KGoKernMaxIn)
-			outMax = KGoKernMaxIn;
-		}
-	NKern::FMWait(&gLock);           // not __e32_atomic_*: Nokia's 9.4 kernel does not have them
-	TInt busy = iBusy;
-	iBusy = 1;
-	NKern::FMSignal(&gLock);
-	if (busy)
-		return KErrInUse;
-	TInt need = inLen + outMax + 1;
-	if (need > iBufSize)
-		{
-		NKern::ThreadEnterCS();
-		Kern::Free(iBuf);
-		iBuf = (TUint8*)Kern::Alloc(need);
-		iBufSize = iBuf ? need : 0;
-		NKern::ThreadLeaveCS();
-		if (!iBuf)
-			{
-			iBusy = 0;
-			return KErrNoMemory;
-			}
-		}
-	if (a1)
-		{
-		TPtr8 in(iBuf, inLen);
-		Kern::KUDesGet(in, *(const TDesC8*)a1);
-		}
-	TGoReq req;
-	req.iNext = NULL;
-	req.iState = 0;
-	req.iFunction = aFunction;
-	req.iIn = iBuf;
-	req.iInLen = inLen;
-	req.iOut = iBuf + inLen;
-	req.iOutMax = outMax;
-	req.iOutLen = 0;
-	req.iResult = KErrDied;
-	req.iDone.iCount = 0;
-	NKern::FSSetOwner(&req.iDone, NULL);   // NULL: the current thread
-	NKern::ThreadEnterCS();                // the client cannot die while Go holds req (on this stack)
-	TBool queued = EFalse;
-	NKern::FMWait(&gLock);
-	if (gState != 2)
-		{
-		TGoReq** pp = &gReqs;
-		while (*pp)
-			pp = &(*pp)->iNext;
-		*pp = &req;
-		queued = ETrue;
-		}
-	NKern::FMSignal(&gLock);
-	if (queued)
-		{
-		Kern::SemaphoreSignal(*gGoSem);
-		NKern::FSWait(&req.iDone);
-		}
-	NKern::ThreadLeaveCS();
-	TInt result = req.iResult;
-	if (a2 && result != KErrDied)
-		{
-		TPtrC8 out(req.iOut, req.iOutLen);
-		Kern::KUDesPut(*(TDes8*)a2, out);
-		}
-	iBusy = 0;
-	return result;
+	return CallGo(aFunction, a1, a2, 0);
 	}
 
 // ---- the logical device ----
@@ -691,7 +874,25 @@ TInt DGoKernFactory::Create(DLogicalChannelBase*& aChannel)
 	return aChannel ? KErrNone : KErrNoMemory;
 	}
 
+#ifdef GOSYM_KEXT
+// kind = "kext": a kernel extension in the ROM's extension chain (also an LDD for its clients). The kernel calls this
+// at boot in the supervisor thread, in extension order; Go starts then. It never fails the boot.
+DECLARE_STANDARD_EXTENSION()
+	{
+	NKern::ThreadEnterCS();
+	TInt r = StartGo();
+	NKern::ThreadLeaveCS();
+	Logf("extension started at tick %d: %d", NKern::TickCount(), r);
+	return KErrNone;
+	}
+
+DECLARE_EXTENSION_LDD()
+	{
+	return new DGoKernFactory;
+	}
+#else
 DECLARE_STANDARD_LDD()
 	{
 	return new DGoKernFactory;
 	}
+#endif

@@ -15,15 +15,16 @@ import "time"
 
 // Symbian error codes for Reply.
 const (
-	KErrNone         = 0
-	KErrNotFound     = -1
-	KErrGeneral      = -2
-	KErrNoMemory     = -4
-	KErrNotSupported = -5
-	KErrArgument     = -6
-	KErrOverflow     = -9
-	KErrDied         = -13
-	KErrTimedOut     = -33
+	KErrNone             = 0
+	KErrNotFound         = -1
+	KErrGeneral          = -2
+	KErrNoMemory         = -4
+	KErrNotSupported     = -5
+	KErrArgument         = -6
+	KErrOverflow         = -9
+	KErrDied             = -13
+	KErrPermissionDenied = -46
+	KErrTimedOut         = -33
 )
 
 // A Request is one RGoKern::Call of a user-side client.
@@ -31,6 +32,8 @@ type Request struct {
 	Func   int    // the client's function number (0 or more)
 	In     []byte // the client's input (a copy)
 	OutMax int    // the size of the client's output buffer
+	HAL    bool   // a HAL function of a group from ServeHAL, not a channel call
+	Caps   uint32 // the capabilities Require set for this function, checked in the caller's thread (bit per Capability)
 	h      uint32
 	done   bool
 }
@@ -164,4 +167,111 @@ func itoa(v int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// Capability is a Symbian platform security capability (TCapability).
+type Capability int
+
+const (
+	CapTCB Capability = iota
+	CapCommDD
+	CapPowerMgmt
+	CapMultimediaDD
+	CapReadDeviceData
+	CapWriteDeviceData
+	CapDRM
+	CapTrustedUI
+	CapProtServ
+	CapDiskAdmin
+	CapNetworkControl
+	CapAllFiles
+	CapSwEvent
+	CapNetworkServices
+	CapLocalServices
+	CapReadUserData
+	CapWriteUserData
+	CapLocation
+	CapSurroundingsDD
+	CapUserEnvironment
+)
+
+// HasCapability reports whether c was among the capabilities that Require set for this call (the caller has them:
+// the driver checked them in the caller's thread before Go got the call).
+func (r *Request) HasCapability(c Capability) bool {
+	return c >= 0 && c < 32 && r.Caps&(1<<uint(c)) != 0
+}
+
+// Read copies n bytes of kernel-visible memory at addr (ROM, kernel data, the current process). An address that is
+// not mapped gives an error instead of a fault.
+func Read(addr uint32, n int) ([]byte, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	b := make([]byte, n)
+	if r := safeRead(addr, b); r != n {
+		return nil, Error(r)
+	}
+	return b, nil
+}
+
+// PatchROM replaces bytes of the XIP ROM for every process, through RAM shadow pages (Epoc::AllocShadowPage,
+// CopyToShadowMemory). If old is not nil, the ROM must hold exactly old at addr first (KErrNotFound otherwise), so a
+// patch made for other firmware does not land. The patch lasts until RestoreROM or a restart.
+func PatchROM(addr uint32, old, new []byte) error {
+	if len(new) == 0 || (old != nil && len(old) != len(new)) {
+		return Error(KErrArgument)
+	}
+	if old != nil {
+		cur, err := Read(addr, len(old))
+		if err != nil {
+			return err
+		}
+		if string(cur) != string(old) {
+			return Error(KErrNotFound)
+		}
+	}
+	if r := romPatch(addr, new); r != KErrNone {
+		return Error(r)
+	}
+	return nil
+}
+
+// RestoreROM drops the shadow page that holds addr: the whole page is the ROM's again (all patches in it end).
+func RestoreROM(addr uint32) error {
+	if r := romRestore(addr); r != KErrNone {
+		return Error(r)
+	}
+	return nil
+}
+
+// ServeHAL sends the HAL functions of group (UserSvr::HalFunction(group, function, a1, a2), with the descriptor
+// contract of a channel call) to Next and Serve as requests with HAL set. Groups the kernel or the variant uses
+// give an error (KErrInUse); the kernel refuses 0, 1, 3 and 32 or more.
+func ServeHAL(group int) error {
+	if r := halRegister(group); r != KErrNone {
+		return Error(r)
+	}
+	return nil
+}
+
+// Require makes channel function fn (0..63) need the given capabilities: the driver checks them in the caller's
+// thread, and a caller without them gets KErrPermissionDenied (with the kernel's PlatSec diagnostic) without Go seeing
+// the call. Any process can open the channel, so give every function that changes the system a Require.
+func Require(fn int, caps ...Capability) error { return require(0, fn, caps) }
+
+// RequireHAL is Require for the functions of the ServeHAL group.
+func RequireHAL(fn int, caps ...Capability) error { return require(1, fn, caps) }
+
+func require(source, fn int, caps []Capability) error {
+	var mask uint32
+	for _, c := range caps {
+		if c < 0 || c > CapUserEnvironment {
+			return Error(KErrArgument)
+		}
+		mask |= 1 << uint(c)
+	}
+	if r := setRequired(source, fn, mask); r != KErrNone {
+		return Error(r)
+	}
+	return nil
 }

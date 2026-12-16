@@ -26,7 +26,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 | Networking (`net`, `net/http`) and Go's own `crypto/tls` (native) | works in emulation (qembian's emulated WLAN) |
 | Go packages for P&S, IPC, metrics | works in emulation (`examples/golib`: 18 checks) |
 | Source-level debugging, goroutine list, Go value printers (gdb) | works in emulation only |
-| Kernel drivers (`kind = "ldd"`, package `gosym/symbian/kernel`) | works in emulation, on qembian's kernel and on Nokia's own 9.4 kernel |
+| Kernel drivers and extensions (`kind = "ldd"`, `"kext"`, package `gosym/symbian/kernel`) | works in emulation, on qembian's kernel and on Nokia's own 9.4 kernel |
 | Real Nokia 5800 | **not tested yet** |
 
 ## Requirements
@@ -60,7 +60,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`).
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`). `examples/gobootlog` (a Go kernel extension that records the boot).
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -82,7 +82,7 @@ Tools: `tools/gotop` (the running gosym programs on the phone, with their metric
 | `test [DIR] [--arm\|--phone] [--session S] [-- ARGS]` | `go test` (ARGS, default `./...`) on the PC; `--arm`: each package with tests as a TinyGo binary for 32-bit ARM (GOARM=6) with gosym's patches, run under qemu-arm; `--phone`: the tests of the package in DIR as a gosym EXE in qembian (section "Tests") |
 | `tinygoroot [--nethttp tinygo\|go]` | Print gosym's patched TinyGo root (made if needed), for plain `tinygo build` runs with gosym's patches |
 
-With `kind = "ldd"` in gosym.toml, `build` makes `DIR/build/NAME.ldd` and `install` copies it to `C:\sys\bin` of the
+With `kind = "ldd"` or `"kext"` in gosym.toml, `build` makes `DIR/build/NAME.ldd` and `install` copies it to `C:\sys\bin` of the
 qembian session (section "Kernel drivers"); `run` and `package` refuse a driver.
 
 `run` and `install` use the qembian session `$QEMBIAN/build/sydb-gosym` and start it if it does not run.
@@ -106,7 +106,7 @@ sources = []              # native: own Symbian C/C++ files (outside the Go pack
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
 ui = false                # native: true = an S60 app with a window (gosym/symbian/ui) instead of the console
-kind = "exe"              # exe, or ldd: a kernel driver (section "Kernel drivers"; then also kheap_kb, kgstack_kb, kpriority)
+kind = "exe"              # exe; ldd: a kernel driver; kext: a kernel extension (section "Kernel drivers"; kheap_kb, kgstack_kb, kpriority)
 version = "1.0.0"
 ```
 
@@ -787,17 +787,19 @@ phone is in the Offline profile):
   battery`; the indicator's charger bit stays off while HWRM reports the charger. [inferred: the fake modem's EM and
   the host bridge's power service are separate sources.]
 
-## Kernel drivers (kind = "ldd")
+## Kernel drivers and extensions (kind = "ldd", "kext")
 
-A gosym program can run inside the Symbian kernel as a logical device driver (LDD). User-side programs call it
-through the driver's channel. Example: `examples/gokern` (the driver) and `examples/gokern/client` (a gosym program
-that calls it).
+A gosym program can run inside the Symbian kernel: as a logical device driver (LDD, `kind = "ldd"`) that user-side
+programs call through its channel or a HAL group, or as a kernel extension (`kind = "kext"`) that the kernel starts at
+boot from the ROM and that is also such a driver. Examples: `examples/gokern` (driver: calls, kernel events, kernel
+memory, ROM patching, a HAL group), `examples/gokern/client` (a gosym program that calls both), `examples/gobootlog`
+(extension: a timeline of the boot).
 
 ```
-gosym.toml:  kind = "ldd", compiler = "tinygo-native", kheap_kb = 2048, kgstack_kb = 16, kpriority = 12
+gosym.toml:  kind = "ldd" (or "kext"), compiler = "tinygo-native", kheap_kb = 2048, kgstack_kb = 16, kpriority = 12
 gosym build examples/gokern            # -> examples/gokern/build/gokern.ldd (needs QEMBIAN, see below)
 gosym install examples/gokern          # copies it to C:\sys\bin in the qembian session
-gosym run examples/gokern/client -- watch
+gosym run examples/gokern/client -- watch        # also: hooks, events, panic, bootlog
 ```
 
 How it works:
@@ -810,17 +812,25 @@ go.o + runtime/kernel/kglue.cpp --(qembian's kernel SDK: sbs, GCCE 4.4.1, ekern.
 
 - The Go code is compiled exactly as for the native backend. `runtime/kernel/kglue.cpp` replaces `native.c` and Open
   C: it gives TinyGo's runtime its libc functions and Linux system calls on the kernel API (`Kern::`, `NKern::`).
-  Files and sockets return ENOSYS; stdout and stderr go to `Kern::Printf`, one line each, prefixed with the driver
-  name.
-- When the driver is installed (the first `User::LoadLogicalDevice`), it starts a supervisor thread `NAME-go`
-  (absolute priority `kpriority`, default 12 = a foreground app's normal thread; system servers run at 21). Go runs
-  only there. Goroutines are TinyGo tasks with stacks of `kgstack_kb` in the Go heap. The Go heap is one block of
-  `kheap_kb` from the kernel heap. The GC scans the driver's `.data` and `.bss` (`Kern::CodeSegGetMemoryInfo`).
-- When no goroutine can run, the Go thread waits in `Kern::SemaphoreWait` (gosym's TinyGo patch 7). A client call
-  or a kernel event signals the semaphore.
-- A client call (`RGoKern::Call` in `runtime/kernel/gokern.h`, or the `gkc_*` functions of the example client)
-  runs `DoControl`: the client's thread copies the input into the channel's buffer, queues the call, waits on a fast
-  semaphore in a critical section, and copies the output back. Go never touches user memory.
+  Files and sockets return ENOSYS; stdout and stderr go to `Kern::Printf`, one line each, prefixed with the name.
+- When the driver is installed (the first `User::LoadLogicalDevice`), or for an extension at boot
+  (`DECLARE_STANDARD_EXTENSION`), it starts a supervisor thread `NAME-go` (absolute priority `kpriority`, default
+  12 = a foreground app's normal thread; system servers run at 21). Go runs only there. Goroutines are TinyGo tasks
+  with stacks of `kgstack_kb` in the Go heap; the Go heap is one block of `kheap_kb` from the kernel heap. The GC
+  scans the driver's `.data` and `.bss` (`Kern::CodeSegGetMemoryInfo`; for an extension in ROM, which has no code
+  segment at boot, its `TRomImageHeader` in the ROM's extension chain).
+- When no goroutine can run, the Go thread waits in `Kern::SemaphoreWait` (gosym's TinyGo patch 7). A call or a
+  kernel event signals the semaphore.
+- A call (channel `DoControl`: `RGoKern::Call` in `runtime/kernel/gokern.h`; or `UserSvr::HalFunction` of a group
+  from `ServeHAL`) runs in the caller's thread: it checks the capabilities that `Require` set for the function, copies
+  the input with `Kern::ThreadDesRead` (it fails with KErrBadDescriptor instead of panicking), queues the call, waits on
+  a fast semaphore in a critical section, and writes the output back with `Kern::ThreadDesWrite`. Go never touches
+  user memory.
+- Kernel functions that can take an exception (`Kern::SafeRead`, shadow pages; demand paging) run on the Go
+  thread's own supervisor stack, through a trampoline (`OnSys` in kglue.cpp). The ARM abort handler faults the whole
+  kernel when sp is outside the current thread's supervisor stack, before it looks at the exception, and goroutine
+  stacks are in the Go heap. Found when reading address 4 halted qembian's kernel [verified]; with the trampoline the
+  same read returns KErrArgument.
 - Soft float and 64-bit division come from LLVM's compiler-rt (TinyGo's build for `armv5-unknown-linux-musleabi`
   in `~/.cache/tinygo`): Symbian's libgcc leaves them out, and the kernel cannot import `dfpaeabi.dll`.
 - The driver never unloads (`DObject::CheckedOpen` in `Install`): its Go thread runs its code. A new build takes
@@ -830,57 +840,73 @@ The Go side, package `gosym/symbian/kernel`:
 
 | Function | Does |
 |---|---|
-| `Serve(h)` / `Next()` | Answer client calls: `r.Func`, `r.In`, `r.OutMax`; `r.Reply(result, out)` |
+| `Serve(h)` / `Next()` | Answer calls: `r.Func`, `r.In`, `r.OutMax`, `r.HAL` (a HAL function, not a channel call); `r.Reply(result, out)` |
+| `Require(fn, caps...)`, `RequireHAL(fn, caps...)` | Capabilities a caller needs for a function (0..63), checked in the caller's thread; without them KErrPermissionDenied and Go never sees the call |
+| `ServeHAL(group)` | Serve the HAL group (the kernel refuses 0, 1, 3 and 32 or more; a used group gives KErrInUse) |
+| `WatchEvents(kinds...)`, `NextEvent()` | Kernel events through a `DKernelEventHandler`: process and thread start and end, chunks, libraries; each with the object's full name |
+| `Read(addr, n)` | Kernel-visible memory (ROM, kernel data); an unmapped address gives an error, not a fault |
+| `PatchROM(addr, old, new)`, `RestoreROM(addr)` | Change XIP ROM bytes for every process through RAM shadow pages (`Epoc::AllocShadowPage`, `CopyToShadowMemory`, `FreezeShadowPage`, I-cache sync); `old` must match first |
 | `Log(msg)` | `Kern::Printf` (the serial log in qembian) |
 | `Ticks()`, `TickPeriod()`, `FreeRAM()`, `Wakeups()` | Kernel tick count, tick length, free RAM, kernel waits |
-| `WatchEvents(kinds...)`, `NextEvent()` | Kernel events through a `DKernelEventHandler`: process and thread start and end, chunks, libraries; each with the object's full name |
 
 On the PC (`go test`, `gosym host`) the package has stand-ins: `kernel.Inject(fn, in, outMax)` queues a call for
 `Serve` and returns its reply, so handlers can be tested without a phone (`examples/gokern/main_test.go`).
 
 Rules for driver code:
 
-- Keep the work per call short: the client waits in a critical section and cannot be killed meanwhile. A handler
-  that never replies blocks its client for ever (`Serve` replies `KErrNotSupported` when a handler returns without
+- Any process can open the channel and call the HAL group: give every function that changes the system a `Require`.
+- Keep the work per call short: the caller waits in a critical section and cannot be killed meanwhile. A handler
+  that never replies blocks its caller for ever (`Serve` replies `KErrNotSupported` when a handler returns without
   a reply).
 - A Go panic, `os.Exit` or the end of `main` ends the Go thread (`Kern::Exit`), not the phone. Every waiting and
   later call returns `KErrDied` (-13). TinyGo checks nil pointers, bounds and nil maps itself, so these are panics.
-  A fault in `kglue.cpp` or in `unsafe` Go code that touches a bad address still stops the whole phone.
+  A fault in `kglue.cpp`, in `unsafe` Go code that touches a bad address, or a wrong `PatchROM` still stops the
+  whole phone.
 - An endless loop without a blocking call holds the CPU at `kpriority`: threads below it stop.
-- The glue uses only kernel exports that Nokia's 9.4 `ekern.exe` (5800 v60.0.003) also has. The check: the
-  driver's imports (`elf2e32 --dump=i`) by ordinal against the export table of Nokia's `ekern.exe` (78 of 78 present).
-  No `__e32_atomic_*` (Symbian^3 only), also not through inline functions such as `DObject::Open()`; the
-  kernel-event callback reads objects only through `DObject::FullName`, not through fields (their offsets differ
-  between 9.4 and Symbian^3).
+- New glue code: only kernel exports that Nokia's 9.4 `ekern.exe` (5800 v60.0.003) also has. The check: the
+  driver's imports (`elf2e32 --dump=i`) by ordinal against the export table of Nokia's `ekern.exe` (symbian-5800
+  project: `scripts/ekern-import-check.py`; gokern 89 of 89, gobootlog 90 of 90 present). No `__e32_atomic_*`
+  (Symbian^3 only), also not through inline functions such as `DObject::Open()`; read kernel objects only through
+  exported functions (`DObject::FullName`), not through fields (their offsets differ between 9.4 and Symbian^3); and
+  any call that can take an exception through `OnSys`.
 
 Build requirements: `QEMBIAN` (the kernel SDK is qembian's legacy build container: its epocroot with the EPL kernel
 headers, `ekern.dso`, `ksrt_gcce.lib` and GCCE 4.4.1, as qembian's own `kinspect.ldd`), and podman. The driver is built
 in the Syborg baseport with the device's kernel ABI (`kabi.mmh`, `__KERNEL_ABI_92__` for the 5800). udeb only: the
 epocroot has the kernel startup library for udeb.
 
-Verified (2026-12-16, `examples/gokern` + `examples/gokern/client`, 5800 RM-356 v60.0.003 ROM in qembian), on two
-kernels: qembian's own EPL kernel, and **Nokia's own 9.4 `ekern.exe`** (the composed ROM of the symbian-5800
-project's Nokia-kernel experiment):
+A kernel extension in a ROM: `gosym build` of a `kind = "kext"` project also writes the stand-in file
+`epoc32/release/armv5/udeb/_syborg_NAME.ldd` into qembian's epocroot. qembian's 5800 model lists `gobootlog` as a
+stand-in (kind `kext-ldd`, `baseport = true`) in ROM variant `gosym-kext` only; `tools/device.py build
+nokia-5800-rm356@60.0.003 --variant gosym-kext` makes `hybrid-gosym-kext.img` and leaves the default ROM alone. For
+another extension, add a stand-in like it. Nokia's kernel: the symbian-5800 project's
+`work/emulation/nokia-ekern/compose.py --input hybrid-gosym-kext.img` composes the same ROM with Nokia's `ekern.exe`.
+
+Verified (2026-12-16, 5800 RM-356 v60.0.003 ROM in qembian), on two kernels: qembian's own EPL kernel, and **Nokia's
+own 9.4 `ekern.exe`** (the composed ROM of the symbian-5800 project's Nokia-kernel experiment):
 
 | Check | Result (both kernels) |
 |---|---|
-| Load, Go thread, heap | `code 0xd4500000 +0x3fdc4`, 2 MB Go heap from the kernel heap, `hello from Go in the kernel` |
-| Echo, SHA-256 of "abc" | `HELLO KERNEL`, `ba7816bf...15ad`, 1 to 4 ms per call |
+| Load, Go thread, heap | 2 MB Go heap from the kernel heap, `hello from Go in the kernel` |
+| Echo, SHA-256 of "abc" | `HELLO KERNEL`, `ba7816bf...15ad`, 1 to 9 ms per call |
 | `time.Sleep` 250 ms in a handler | `slept 251 ms` |
 | fib in 4 goroutines over a channel | `map[20:6765 21:10946 22:17711 23:28657]` |
 | Allocate 1 MB, drop it, `runtime.GC()` | heap 1100896 -> 50512 bytes |
 | Output larger than the client's buffer | cut, `KErrOverflow` (-9) |
 | Kernel events (start and end of processes and threads) | `add-process gokernc.exe[e5800ad1]0001`, `start-thread ...::Main`, `kill-thread`, `remove-process`; none lost |
+| `Read` of the ROM header, and of address 4 | the same 16 bytes as the client reads in user mode; address 4: KErrArgument (-6), no fault |
+| HAL group 28 | `UserSvr::HalFunction(28, 0, "hello hal")` -> `hal: HELLO HAL` |
+| `PatchROM` at ROM header + 0x180 (16 zero bytes) | the client then reads `gosym was here!!` there in user mode; a second patch over non-zero bytes: KErrNotFound; `RestoreROM`: zeros again |
+| `Require(12, CapTCB)`, a caller without TCB | KErrPermissionDenied (-46) and one PlatSec diagnostic; Go never saw the call |
+| Extension `gobootlog` at boot | started at tick 26 (qembian) / 16 (Nokia), before the file server's first thread; 254 and 267 events from boot (process and thread start and end), none lost; the client reads the timeline later |
 | Nil map write in a handler | `panic: ... assignment to entry in nil map`, Go thread ends, that call and later calls get -13; the phone runs on (`sydb ps`) |
 | Debug kernel's precondition checks (qembian's kernel) | no assertion |
 
 Not done yet (research notes in the symbian-5800 project, `work/GOLANG.md` section 9):
 
-- Kernel extensions (`kind = "kext"`, started at boot): the same glue with `DECLARE_STANDARD_EXTENSION`; the file
-  must be in the ROM's extension chain (a qembian device profile stand-in of kind `kext-ldd`, or a custom firmware).
 - PDDs and hardware: Go cannot run in an interrupt. An ISR in C would queue a DFC that signals the Go semaphore.
-- Asynchronous calls (`DoRequest`), more than one call per channel at a time, a timeout for a Go thread that does
-  not answer, a signed package for the real phone, kernel-side gdb symbols.
+- Asynchronous calls (`DoRequest`), a timeout for a Go thread that does not answer, a signed package for the real
+  phone, kernel-side gdb symbols.
 
 ## Limits
 
@@ -921,7 +947,7 @@ Not done yet (research notes in the symbian-5800 project, `work/GOLANG.md` secti
 | `runtime/alloca.h` | Open C has no `alloca.h` |
 | `runtime/ld-bigtext.sh` | `ld` wrapper: `.data` at 0x1000000 instead of 0x400000 (full Go has ~8 MB of code); adds `GOSYM_EXTRA_OBJS` and `GOSYM_LDFLAGS` |
 | `runtime/cc-cache.sh` | Compiler wrapper (`SYMDEV_GXX`): caches objects by flags + preprocessed source, because symdev recompiles everything on every build |
-| `runtime/kernel/kglue.cpp` | `kind = "ldd"`: the LDD (factory, channel), the Go thread, and TinyGo's libc and Linux system calls on the kernel API (section "Kernel drivers") |
+| `runtime/kernel/kglue.cpp` | `kind = "ldd"`, `"kext"`: the LDD (factory, channel, HAL group; extension entry), the Go thread, the OnSys trampoline, kernel events, memory and ROM hooks, and TinyGo's libc and Linux system calls on the kernel API (section "Kernel drivers") |
 | `runtime/kernel/gokern.h` | The contract between a gosym driver and its clients (`RGoKern`) |
 | `runtime/kernel/build-ldd.sh` | Links the driver in qembian's legacy container (the kernel SDK) |
 | `go/symbian/kernel/` | The Go side of a driver: calls, kernel events, log, ticks |

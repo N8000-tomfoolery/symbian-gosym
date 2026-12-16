@@ -2,7 +2,7 @@
 name = "gokernc"
 uid3 = "0xe5800ad1"
 compiler = "tinygo-native"
-capabilities = []
+capabilities = ["WriteDeviceData"]   # the driver allows ROM patching only with it (hooks)
 console = false
 sources = ["symbian/client.cpp"]
 version = "1.0.0"

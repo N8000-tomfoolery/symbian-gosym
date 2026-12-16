@@ -81,3 +81,17 @@ func watch(mask uint32) int    { return KErrNotSupported }
 func takeEvent() (Event, bool) { return Event{}, false }
 
 func waitKernelEvent() { select {} }
+
+// On the PC there is no kernel: no HAL, no kernel memory, no ROM.
+func halRegister(group int) int          { return KErrNotSupported }
+func safeRead(addr uint32, b []byte) int { return KErrNotSupported }
+func romPatch(addr uint32, b []byte) int { return KErrNotSupported }
+func romRestore(addr uint32) int         { return KErrNotSupported }
+
+// On the PC the requirement is kept but not enforced (Inject has no caller).
+func setRequired(source, fn int, mask uint32) int {
+	if fn < 0 || fn >= 64 {
+		return KErrArgument
+	}
+	return KErrNone
+}
