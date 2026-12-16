@@ -39,7 +39,12 @@ TInt Dev() {
     if (r != KErrNone) return r;
     gFbsOpen = ETrue;
   }
-  if (!gDev) {
+  // A new screen device each time: one kept from an earlier call keeps the screen mode it was made in (seen
+  // 2026-12-16 on the S24's 5800: 640x360 from an access point query in landscape, later a portrait screen copied
+  // as a black and a white half).
+  delete gDev;
+  gDev = NULL;
+  {
     CWsScreenDevice* d = new CWsScreenDevice(gWs);
     if (!d) return KErrNoMemory;
     r = d->Construct();
@@ -76,6 +81,15 @@ void PhysicalPos(int& aX, int& aY) {
 }  // namespace
 
 extern "C" {
+
+// Wake the phone as user activity does (User::ResetInactivityTime: the light comes on, the screen saver goes). While
+// the display is off the window server copies a black screen and Avkon drops touches (seen 2026-12-16 on the S24's
+// 5800). Returns 1 when the phone had been idle for at least idle_s seconds: the caller then gives the light time.
+int gs_ws_wake(int idle_s) {
+  TInt idle = User::InactivityTime().Int();
+  User::ResetInactivityTime();
+  return idle >= idle_s ? 1 : 0;
+}
 
 // The screen size in pixels (the current screen mode).
 int gs_ws_screen(int* w, int* h) {

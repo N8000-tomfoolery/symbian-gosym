@@ -86,6 +86,7 @@ W void gs_gquery_cancel(int q) { (void)q; }
 W void gs_gquery_free(int q) { (void)q; }
 W int gs_gquery_key(int c) { (void)c; return 0; }
 W int gs_ui_background(void) { return 0; }
+W int gs_ws_wake(int i) { (void)i; return 0; }
 W int gs_ws_screen(int *w, int *h) { *w = 0; *h = 0; return -5; }
 W int gs_ws_shot(void *b, int m, int *w, int *h) { (void)b; (void)m; *w = 0; *h = 0; return -5; }
 W int gs_ws_raw(int k, int a, int b) { (void)k; (void)a; (void)b; return -5; }

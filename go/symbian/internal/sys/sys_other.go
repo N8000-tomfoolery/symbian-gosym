@@ -95,6 +95,7 @@ func GQueryFree(q int)                                        {}
 func GQueryKey(cmd int) int                                   { return 0 }
 func UIBackground() bool                                      { return false }
 
+func WsWake(idleS int) bool                { return false }
 func WsScreen() (w, h, r int)              { return 0, 0, notSupported }
 func WsShot(buf []byte) (w, h, r int)      { return 0, 0, notSupported }
 func WsRaw(kind, a, b int) int             { return notSupported }

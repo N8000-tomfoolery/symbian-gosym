@@ -849,10 +849,15 @@ apps.Close(a.UID)                              // as the task switcher does; ret
   panel is landscape with the UI turned: before the fix, taps landed outside the screen.
 - `Type` sends EEventKey characters with no scan code to the focused window group. Editors take them; apps that read
   scan codes (the Calculator) do not.
+- While the display is off (light timed out), the screen copy is black and Avkon drops touches. `wserv.Wake` resets
+  the inactivity timer as a key press does and waits 500 ms when the phone was idle; the light was on within that
+  time on the S24's 5800 after 90 s idle.
+- The glue makes a new `CWsScreenDevice` for each call: a device kept from an earlier call keeps the screen mode it
+  was made in (on the S24, a portrait screen then came out as 640x360, half black and half white).
 - Window group names follow `CApaWindowGroupName`: status, UID, caption, document, separated by NUL.
 
-Verified in qembian (2026-12-16, apptest agent 0.1.0 on the 5800): screenshots, raw keys, taps on the Calculator,
-app list, start, close and the focused app. Not tested on a real 5800 yet.
+Verified in qembian and on the S24's 5800 (2026-12-16, apptest agent 0.1.0): screenshots, raw keys, taps on the
+Calculator, app list, start, close and the focused app. Not tested on a real 5800 yet.
 
 ## System events (native backend)
 

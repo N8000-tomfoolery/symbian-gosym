@@ -71,6 +71,7 @@ void gs_gquery_cancel(int q);
 void gs_gquery_free(int q);
 int gs_gquery_key(int cmd);
 int gs_ui_background(void);
+int gs_ws_wake(int idle_s);
 int gs_ws_screen(int *w, int *h);
 int gs_ws_shot(void *buf, int max, int *w, int *h);
 int gs_ws_raw(int kind, int a, int b);
@@ -364,6 +365,7 @@ func WsShot(buf []byte) (w, h, r int) {
 	r = int(C.gs_ws_shot(ptr(buf), C.int(len(buf)), &cw, &ch))
 	return int(cw), int(ch), r
 }
+func WsWake(idleS int) bool    { return C.gs_ws_wake(C.int(idleS)) != 0 }
 func WsRaw(kind, a, b int) int { return int(C.gs_ws_raw(C.int(kind), C.int(a), C.int(b))) }
 func WsChar(code int) int      { return int(C.gs_ws_char(C.int(code))) }
 func WsFocus() int             { return int(C.gs_ws_focus()) }

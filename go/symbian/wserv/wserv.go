@@ -37,6 +37,17 @@ const (
 	ScanHash      = 0x7f
 )
 
+// Wake resets the phone's inactivity timer, as a key press does: the display light comes on and the screen saver
+// goes. While the display is off, Screenshot gives a black screen and Avkon drops touches. When the phone had been
+// idle for idle or longer, Wake waits a moment for the light (500 ms) and reports true. No capability.
+func Wake(idle time.Duration) bool {
+	if sys.WsWake(int(idle / time.Second)) {
+		time.Sleep(500 * time.Millisecond)
+		return true
+	}
+	return false
+}
+
 // Size returns the screen size in pixels (the current screen mode: it changes with the orientation).
 func Size() (w, h int, err error) {
 	w, h, r := sys.WsScreen()
