@@ -24,12 +24,12 @@ nixpath() {   # store path of a nixpkgs package, built on first use (as in the g
   echo "$p"
 }
 GO=$(nixpath go)/bin/go || exit 1
-PROJECTS=$(ls -d examples/*/ tools/*/ | sed 's|/$||')
+PROJECTS=$(ls -d examples/*/ examples/*/client/ tools/*/ 2>/dev/null | sed 's|/$||')
 
 lint() {
   local sc f bad=0
   sc=$(nixpath shellcheck)/bin/shellcheck || return 1
-  for f in gosym runtime/*.sh tests/*.sh examples/*/*.sh; do
+  for f in gosym runtime/*.sh runtime/kernel/*.sh tests/*.sh examples/*/*.sh; do
     [ -f "$f" ] || continue
     bash -n "$f" || { echo "bash -n: $f"; bad=1; }
     "$sc" -S error -x "$f" || bad=1

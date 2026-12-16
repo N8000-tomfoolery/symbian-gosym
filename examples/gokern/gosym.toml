@@ -1,0 +1,8 @@
+# gosym project file (../../README.md, section "Kernel drivers"). kind = "ldd": the program is a logical device
+# driver; its Go code runs in a kernel thread. The client that calls it: client/.
+name = "gokern"
+uid3 = "0xe5800ad0"
+kind = "ldd"
+compiler = "tinygo-native"
+kheap_kb = 2048           # the Go heap, one block from the kernel heap
+version = "1.0.0"

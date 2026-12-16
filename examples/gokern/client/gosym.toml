@@ -1,0 +1,8 @@
+# The user-side client of the gokern driver (../): loads gokern.ldd, opens its channel and calls each function.
+name = "gokernc"
+uid3 = "0xe5800ad1"
+compiler = "tinygo-native"
+capabilities = []
+console = false
+sources = ["symbian/client.cpp"]
+version = "1.0.0"
