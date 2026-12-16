@@ -167,5 +167,7 @@ func main() {
 		fmt.Printf("FAIL: the heap grew %d KB from connection 2 to %d (allowed %d KB)\n", growth/1024, connections, maxGrowth/1024)
 		os.Exit(1)
 	}
+	size, deepest, _ := taskStackStats()
+	fmt.Printf("goroutine stacks: %d of %d bytes used at most (HTTP/3 client and server, QUIC, TLS 1.3)\n", deepest, size)
 	fmt.Printf("PASS: heap growth %d KB from connection 2 to %d (allowed %d KB)\n", growth/1024, connections, maxGrowth/1024)
 }

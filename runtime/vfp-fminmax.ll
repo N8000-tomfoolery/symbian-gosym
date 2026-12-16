@@ -2,7 +2,7 @@
 ; these intrinsics for ARM with VFP (any float ABI, ARMv6 and ARMv7: "Cannot select: setcc ... i64"); gosym replaces
 ; the calls in the IR with these functions (gosym, go_to_native). Semantics as the intrinsics and Go's spec: a NaN
 ; operand gives NaN; -0 is less than +0.
-define internal double @gosym.fminimum(double %a, double %b) "target-cpu"="generic" "target-features"="+armv6,+dsp,+fp64,+strict-align,+vfp2,+vfp2sp,-thumb-mode" {
+define internal double @gosym.fminimum(double %a, double %b) "target-cpu"="generic" "target-features"="+armv5te,+dsp,+fp64,+strict-align,+vfp2,+vfp2sp,-thumb-mode" {
   %nan = fcmp uno double %a, %b
   %lt = fcmp olt double %a, %b
   %gt = fcmp ogt double %a, %b
@@ -17,7 +17,7 @@ define internal double @gosym.fminimum(double %a, double %b) "target-cpu"="gener
   ret double %r
 }
 
-define internal double @gosym.fmaximum(double %a, double %b) "target-cpu"="generic" "target-features"="+armv6,+dsp,+fp64,+strict-align,+vfp2,+vfp2sp,-thumb-mode" {
+define internal double @gosym.fmaximum(double %a, double %b) "target-cpu"="generic" "target-features"="+armv5te,+dsp,+fp64,+strict-align,+vfp2,+vfp2sp,-thumb-mode" {
   %nan = fcmp uno double %a, %b
   %lt = fcmp olt double %a, %b
   %gt = fcmp ogt double %a, %b

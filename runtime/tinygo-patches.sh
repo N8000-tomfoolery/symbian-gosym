@@ -6,7 +6,7 @@
 set -euo pipefail
 src=$1 goroot=$2 rt=$3 nethttp=${4:-tinygo}
 fail() { echo "tinygo-patches.sh: $*" >&2; exit 1; }
-own() { cp --remove-destination "$(readlink -f "$1")" "$1"; chmod u+w "$1"; }
+own() { [ -L "$1" ] || return 0; cp --remove-destination "$(readlink -f "$1")" "$1"; chmod u+w "$1"; }   # a link into the store becomes a real file (once)
 
 # 1. Go's real crypto/tls instead of TinyGo's netdev stub. A real directory of file links: TinyGo's GOROOT merge
 #    treats a directory symlink as a file. cache.go needs sync.Map.CompareAndSwap, which TinyGo lacks.
@@ -163,3 +163,65 @@ f=$src/internal/task/task_stack_arm.S
 own "$f"
 perl -0pi -e 's{(\n\s*)push \{r4-r11, lr\}\n}{$1push {r4-r11, lr}\n#if defined(GOSYM_VFP) || defined(__ARM_FP)\n    .fpu vfp\n    vpush {d8-d15} // gosym: callee-saved VFP registers\n#else\n    sub sp, sp, #64 // gosym: the same frame without VFP\n#endif\n}; s{(\n\s*)pop \{r4-r11, pc\}}{\n#if defined(GOSYM_VFP) || defined(__ARM_FP)\n    vpop {d8-d15}\n#else\n    add sp, sp, #64\n#endif$1pop {r4-r11, pc}}' "$f"
 [ "$(grep -c 'GOSYM_VFP' "$f")" = 2 ] || fail "task_stack_arm.S: tinygo_swapTask not patched"
+
+# 11. Goroutine stack use (README "Goroutine stacks"). TinyGo gives every goroutine the same fixed stack (stack_kb)
+#     and finds an overflow only afterwards, when the canary at the stack's bottom has changed. Stacks start zeroed,
+#     so the lowest non-zero word above the canary marks the deepest point a goroutine reached: task.StackStats gives
+#     the deepest use of all goroutines (ended and live; symbian.StackStats), and the first time a goroutine comes
+#     within 512 bytes of its stack's end Pause prints a warning (the canary check still stops a real overflow).
+f=$src/internal/task/task_stack.go
+own "$f"
+cat >> "$f" <<'GO'
+
+// gosym: goroutine stack use (tinygo-patches.sh patch 11). Stacks start zeroed (runtime.alloc), so the lowest
+// non-zero word above the canary marks the deepest point a goroutine reached.
+var gosymStackSize uintptr // the stack size of goroutines (-stack-size: the same for all)
+var gosymStackMax uintptr  // the deepest use of an ended goroutine
+
+// gosymRedZone: a goroutine that writes this close to its stack's end gets a warning (Pause).
+const gosymRedZone = 512
+
+func stackUsed(t *Task) uintptr {
+	base := uintptr(unsafe.Pointer(t.state.canaryPtr))
+	for p := base + unsafe.Sizeof(uintptr(0)); p < base+gosymStackSize; p += unsafe.Sizeof(uintptr(0)) {
+		if *(*uintptr)(unsafe.Pointer(p)) != 0 {
+			return base + gosymStackSize - p
+		}
+	}
+	return 0
+}
+
+// StackStats returns the goroutine stack size, the deepest stack use of any goroutine so far (ended or live) and
+// the number of live goroutines. It reads every live stack: call it now and then, not in a loop.
+func StackStats() (size, max uintptr, live int) {
+	max = gosymStackMax
+	for t := allTasks; t != nil; t = t.AllNext {
+		live++
+		if u := stackUsed(t); u > max {
+			max = u
+		}
+	}
+	return gosymStackSize, max, live
+}
+
+// gosymNearEnd reports (once true, it stays) whether the goroutine has written into the last gosymRedZone bytes.
+func gosymNearEnd(t *Task) bool {
+	base := uintptr(unsafe.Pointer(t.state.canaryPtr))
+	for p := base + unsafe.Sizeof(uintptr(0)); p < base+gosymRedZone; p += 16 * unsafe.Sizeof(uintptr(0)) {
+		if *(*uintptr)(unsafe.Pointer(p)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+var gosymStackWarned bool
+GO
+perl -0pi -e 's{(\n\t\*s\.canaryPtr = stackCanary\n)}{$1\tgosymStackSize = stackSize // gosym (patch 11)\n}' "$f"
+perl -0pi -e 's{(\t\tclearDeadStack\(t\)\n)}{\t\tif u := stackUsed(t); u > gosymStackMax { // gosym (patch 11): before the clearing\n\t\t\tgosymStackMax = u\n\t\t}\n$1}' "$f"
+grep -q 'gosymStackSize = stackSize' "$f" || fail "task_stack.go: initialize not patched (11)"
+grep -q 'u > gosymStackMax { // gosym' "$f" || fail "task_stack.go: taskExit not patched (11)"
+f=$src/internal/task/task_stack_unicore.go
+own "$f"
+perl -0pi -e 's{(\tif \*currentTask\.state\.canaryPtr != stackCanary \{\n\t\truntimePanic\("goroutine stack overflow"\)\n\t\}\n)}{$1\tif !gosymStackWarned \&\& gosymNearEnd(currentTask) { // gosym (patch 11)\n\t\tgosymStackWarned = true\n\t\tprintln("gosym: a goroutine came within", gosymRedZone, "bytes of the end of its stack of", int(gosymStackSize/1024), "KB: raise stack_kb in gosym.toml")\n\t}\n}' "$f"
+grep -q 'gosymNearEnd(currentTask)' "$f" || fail "task_stack_unicore.go: Pause not patched (11)"

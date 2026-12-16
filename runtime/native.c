@@ -161,6 +161,21 @@ static void log_unknown(long nr) {
   gs_log((const unsigned char *)m, (unsigned)i);
 }
 /* One startup line in the debug log: "LABEL 0xA +0xB". */
+void gosym_stack_report(unsigned *size, unsigned *used);   /* Go, runtime/heap_gosym.go */
+static void log_stack(unsigned used, unsigned size) {
+  char m[80]; int i = 0; unsigned v[2]; int j;
+  const char *t = "goroutine stacks: deepest use ";
+  v[0] = used; v[1] = size;
+  while (*t) m[i++] = *t++;
+  for (j = 0; j < 2; j++) {
+    char d[12]; int k = 0; unsigned x = v[j];
+    do { d[k++] = (char)('0' + x % 10); x /= 10; } while (x);
+    while (k) m[i++] = d[--k];
+    t = j == 0 ? " of " : " bytes";
+    while (*t) m[i++] = *t++;
+  }
+  gs_log((const unsigned char *)m, (unsigned)i);
+}
 static void log_range(const char *label, unsigned long a, unsigned long b) {
   char m[64]; int i = 0, k; const char *hx = "0123456789abcdef";
   while (*label && i < 30) m[i++] = *label++;
@@ -341,5 +356,10 @@ int gosym_run(void) {
   argv[n] = 0;
   fill_ehdr();
   if (setjmp(g_exit_jmp) == 0) g_exit_code = main(n, argv);
+  { /* the deepest goroutine stack use (README "Goroutine stacks"): "gosym log: goroutine stacks used 0x... of 0x..." */
+    unsigned size = 0, used = 0;
+    gosym_stack_report(&size, &used);
+    if (size) log_stack(used, size);
+  }
   return g_exit_code;
 }

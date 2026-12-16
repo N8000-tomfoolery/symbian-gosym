@@ -116,10 +116,12 @@ load() {
   case $HTTP_MODE in system|go) ;; *) die "http must be system or go (got '$HTTP_MODE')";; esac
   GC_MODE=$(cfg gc precise)   # native: TinyGo's GC, precise (default) or conservative (README: "Memory")
   case $GC_MODE in conservative|precise) ;; *) die "gc must be conservative or precise (got '$GC_MODE')";; esac
-  # native: floating point on the ARM11's VFP (vfp, the default: ARMv6 code, VFP instructions, soft-float calling as
+  # native: floating point on the ARM11's VFP (vfp, the default: ARMv5TE code with VFPv2 instructions, soft-float calling as
   # Symbian's EABI) or in software (soft: ARMv5, as before 2026-12-16). GOSYM_FPU overrides it (comparisons).
   FPU=${GOSYM_FPU:-$(cfg fpu vfp)}
   case $FPU in vfp|soft) ;; *) die "fpu must be vfp or soft (got '$FPU')";; esac
+  # native: the stack of every goroutine in KB (TinyGo has no growing stacks; README "Goroutine stacks")
+  STACK_KB=$(cfg stack_kb 64); [[ $STACK_KB =~ ^[0-9]+$ && $STACK_KB -ge 4 && $STACK_KB -le 1024 ]] || die "stack_kb must be 4..1024"
   # Own Symbian C/C++ files of the project (paths relative to it; keep them out of the Go package directory, for
   # example in symbian/) and extra libraries. Headers next to a source file are copied too.
   XSRC=$(cfg sources "[]" | tr -d '[]",' | xargs); XLIBS=$(cfg libraries "[]" | tr -d '[]",' | xargs)
@@ -299,7 +301,7 @@ go_to_native() {
   # llc must be the LLVM major version TinyGo was built with (its IR goes through it).
   PATH=$tg/bin:$go/bin:$PATH tinygo version | grep -q 'LLVM version 20\.' \
     || die "TinyGo is not on LLVM 20: change llvmPackages_20 in gosym to match 'tinygo version'"
-  # fpu = "soft": armv5-unknown-linux-musleabi, soft float; fpu = "vfp": armv6 with VFP instructions, soft-float
+  # fpu = "soft": armv5-unknown-linux-musleabi, soft float; fpu = "vfp": ARMv5TE with VFPv2 instructions, soft-float
   # calling (the Symbian EABI). Own GC and cooperative goroutines (no threads).
   # http = "system" and a program that uses net/http: build tag gosym_syshttp (go/symbian/http_native.go sets
   # http.DefaultTransport), runtime/httpglue.cpp with the HTTP framework's libraries (symdev_project), and Go's own
@@ -316,7 +318,7 @@ go_to_native() {
     fi
   fi
   local tags=(-tags gosym_native) nethttp=$NETHTTP
-  local kflags=()
+  local kflags=(-stack-size=${STACK_KB}KB)   # user programs: stack_kb; a kernel driver: kgstack_kb (below)
   if [ "$KERNEL" = true ]; then tags=(-tags gosym_native,gosym_kernel); kflags=(-stack-size=${KGSTACK_KB}KB); fi
   if [ "$SYSHTTP" = true ]; then
     tags=(-tags gosym_native,gosym_syshttp)
@@ -328,7 +330,7 @@ go_to_native() {
   local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
   local bi; bi=$(build_info_ldflags "$tg" "$go")
   local mpf; mpf=$(modpatch_goflags "$go") || exit 1
-  local goarm=5; [ "$FPU" = vfp ] && goarm=6   # GOARM=6: ARMv6 with VFP (TinyGo: armv6-unknown-linux-musleabihf)
+  local goarm=5; [ "$FPU" = vfp ] && goarm=6   # GOARM=6: VFP code (TinyGo: armv6-unknown-linux-musleabihf; made ARMv5TE below)
   (cd "$P" && PATH=$tg/bin:$go/bin:$PATH TINYGOROOT=$tgroot GOOS=linux GOARCH=arm GOARM=$goarm GOFLAGS=$mpf \
     tinygo build "${TINYGO_NATIVE_FLAGS[@]}" "${tags[@]}" "${kflags[@]}" -gc="$GC_MODE" "${dbg[@]}" ${bi:+"$bi"} \
       -o "$n/new/app.ll" "${flags[@]}" .)   # .ll: output LLVM IR
@@ -337,11 +339,15 @@ go_to_native() {
   sed -e 's/asm sideeffect "svc #0", "\([^"]*\)"/asm sideeffect "push {lr}\\0Abl gosym_linux_svc\\0Apop {lr}", "\1,~{cc},~{memory}"/' \
     "$n/new/app.ll" > "$n/app-sym.ll.new"
   ! grep -q '"svc #0"' "$n/app-sym.ll.new" || die "an svc #0 in an unknown form is left in the IR"
-  # fpu = "vfp": keep the VFP instructions, but pass floats in core registers (soft-float calling, "softfp"), as
-  # GCCE's code and the Symbian EABI do; TinyGo's GOARM=6 target is hard-float (musleabihf).
+  # fpu = "vfp": TinyGo's GOARM=6 gives VFPv2 code for ARMv6, hard-float (musleabihf). gosym makes it ARMv5TE with
+  # VFPv2 and soft-float calling ("softfp": floats in core registers, as GCCE's code and the Symbian EABI): LLVM uses
+  # LDREXD/STREXD for 64-bit atomics on any ARMv6, but they came with ARMv6K and the ARM1136 has none (undefined
+  # instruction, found 2026-12-16 in net/http). On ARMv5TE atomics are calls to native.c's __sync_* functions.
   if [ "$FPU" = vfp ]; then
-    sed -i 's/^target triple = "armv6-unknown-linux-musleabihf"/target triple = "armv6-unknown-linux-musleabi"/' "$n/app-sym.ll.new"
-    grep -q '^target triple = "armv6-unknown-linux-musleabi"$' "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target triple in the IR"
+    sed -i -e 's/^target triple = "armv6-unknown-linux-musleabihf"/target triple = "armv5te-unknown-linux-musleabi"/' \
+      -e 's/"target-features"="+armv6,/"target-features"="+armv5te,/g' "$n/app-sym.ll.new"
+    grep -q '^target triple = "armv5te-unknown-linux-musleabi"$' "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target triple in the IR"
+    ! grep -q '"target-features"="+armv6' "$n/app-sym.ll.new" || die "fpu = vfp: unexpected target features in the IR"
     # Go's min and max of float64: LLVM 20 cannot select llvm.minimum/maximum.f64 for ARM with VFP; gosym's own
     # functions (runtime/vfp-fminmax.ll) instead.
     if grep -q '@llvm\.\(minimum\|maximum\)\.f64(' "$n/app-sym.ll.new"; then
@@ -372,7 +378,7 @@ go_to_native() {
   # TinyGo's ARM assembly (goroutine switch, stack scan, longjmp) and the svc stub, assembled with GCCE.
   toolchain
   ts=$tgroot/src   # the patched root: task_stack_arm.S matches its calleeSavedRegs (patch 10)
-  local aflags=(-march=armv5t); [ "$FPU" = vfp ] && aflags=(-march=armv6 -mfpu=vfp -mfloat-abi=softfp -DGOSYM_VFP)
+  local aflags=(-march=armv5t); [ "$FPU" = vfp ] && aflags=(-march=armv5te -mfpu=vfp -mfloat-abi=softfp -DGOSYM_VFP)
   for s in "$ts/runtime/asm_arm.S" "$ts/internal/task/task_stack_arm.S" "$G/runtime/native_svc.S"; do
     env -u LD_LIBRARY_PATH "${GCCE}gcc" "${aflags[@]}" -marm -c -x assembler-with-cpp "$s" -o "$n/$(basename "$s" .S).o" \
       || die "assembling $s failed"

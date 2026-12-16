@@ -103,6 +103,7 @@ nethttp = "tinygo"        # native: tinygo (TinyGo's net/http, smaller) or go (G
 http = "system"           # native: net/http's default transport: system (the phone's HTTP stack) or go (section "System HTTP")
 gc = "precise"            # native: TinyGo's GC, precise (default) or conservative (section "Memory")
 fpu = "vfp"               # native: floating point on the VFP (default) or soft (section "Floating point")
+stack_kb = 64             # native: the stack of every goroutine in KB (section "Goroutine stacks")
 sources = []              # native: own Symbian C/C++ files (outside the Go package dir, e.g. ["symbian/srv.cpp"])
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
@@ -464,7 +465,8 @@ runner). Run it before a push.
 | `host` | the wasm backend end to end on the PC: `examples/gowasm` through wasm2c and gcc, run |
 | `gcstack` | `tests/gcstack`: an HTTP/3 client and server in one process, 32-bit ARM under qemu-arm, 6 QUIC connections; fails when the heap grows more than 512 KB (patch 6). Without patch 6 it grows 1158 KB, with it 1 KB |
 
-On the phone, by hand: `tests/vfp` (floating point results against `GOSYM_FPU=soft`, `vfptest soak SECONDS` for two at
+On the phone, by hand: `tests/workload` (TLS, crypto, JSON and HTTP timings with the stack use; sections "TLS speed"
+and "Goroutine stacks"), `tests/vfp` (floating point results against `GOSYM_FPU=soft`, `vfptest soak SECONDS` for two at
 once) and `tests/heap` (free RAM and Go heap while it allocates; sections "Floating point" and "Memory"). The
 `compile` suite builds both.
 
@@ -520,15 +522,67 @@ go wasm sha256 34856 ms and sort 7554 ms;
 every wasm memory access was a call to Open C's `memcpy`). TinyGo on wasm has a very slow GC and sort here;
 the full Go runtime on wasm does not (79 ms GC), so that part is specific to TinyGo's wasm runtime (not analysed).
 
+## Goroutine stacks (native backend)
+
+Every goroutine has a fixed stack of `stack_kb` (default 64 KB, from the Go heap; TinyGo has no growing stacks), the
+main goroutine too. An overflow is found only afterwards, at the next goroutine switch, when the canary at the stack's
+bottom has changed; in the tests a 4 KB stack overflowed into other memory first (KERN-EXEC 3), so choose the size
+from measurements with a margin. Patch 11 (`runtime/tinygo-patches.sh`) helps:
+
+- When a program ends gosym logs its deepest goroutine stack use: `gosym log: goroutine stacks: deepest use 3352 of
+  65536 bytes` (stacks start zeroed; the lowest non-zero word is the deepest point reached).
+- `symbian.StackStats()` gives the same (and the number of live goroutines) while the program runs.
+- The first time a goroutine writes into the last 512 bytes of its stack, gosym prints `gosym: a goroutine came
+  within 512 bytes of the end of its stack of N KB: raise stack_kb in gosym.toml`.
+
+Measured (2026-12-16, `tests/workload` in qembian; `tests/gcstack` under qemu-arm):
+
+| Work | Deepest stack use |
+|---|---|
+| Start-up (package init) | 2.4 KB |
+| TLS 1.3 handshake with X25519 or P-256, HTTP/1.1 server, JSON | 4.5 KB |
+| HTTP/3 client and server (quic-go, TLS 1.3) | 24 KB |
+| TLS 1.3 handshake with Go's default key exchange (X25519MLKEM768: ML-KEM keeps large arrays on the stack) | 28 KB |
+
+So a program that makes TLS connections with Go's default settings needs about 28 KB; one without TLS (or with
+`CurvePreferences` without ML-KEM) fits in 8 to 16 KB. Run the program's real work once, read the log line, and set
+`stack_kb` to about twice the deepest use.
+
+## TLS speed (native backend)
+
+`tests/workload` times the TLS handshake (client and server in one process, over a pipe) and its primitives; the
+profile is from `tools/goprof`. In qembian (QEMU: compare the rows, not the absolute times with the phone):
+
+| Handshake, both sides | ms | | Primitive | ms |
+|---|---|---|---|---|
+| TLS 1.3, Go's default (X25519MLKEM768) | 34.9 | | X25519 keygen + ECDH, 2 keys | 7.1 |
+| TLS 1.3, X25519 | 26.7 | | P-256 keygen + ECDH, 2 keys | 9.5 |
+| TLS 1.3, P-256 | 33.2 | | ML-KEM-768 keygen + encaps + decaps | 5.1 |
+| TLS 1.3, X25519, RSA-2048 certificate | 48.0 | | ECDSA P-256 sign / verify | 5.7 / 7.0 |
+| TLS 1.2, X25519 | 26.7 | | RSA-2048 sign / verify | 34.1 / 1.0 |
+| TLS 1.3 resumed (session ticket) | 15.0 | | AES-128-GCM / ChaCha20-Poly1305, 256 KB | 11.3 / 3.8 |
+
+- The time is field and bignum arithmetic: P-256 field multiply 11% of the samples, RSA's Montgomery multiply 11%,
+  the X25519 field multiply and square 11.5%, ML-KEM about 6%; allocation and the GC about 11%.
+- For a client on the phone: resumption halves a handshake (a `tls.Config.ClientSessionCache` shared between
+  connections); X25519 is cheaper than P-256; verifying an RSA signature (1 ms) is much cheaper than an ECDSA one
+  (7 ms), so a server chain of RSA certificates costs the phone less; ChaCha20-Poly1305 is 3 times faster than
+  AES-GCM (Go's client puts it first when the CPU has no AES instructions; a server may still choose AES-GCM).
+
 ## Floating point (native backend)
 
 The 5800's ARM1136JF-S has a VFP floating point unit (VFPv2). With `fpu = "vfp"` (the default since 2026-12-16)
-gosym builds programs for ARMv6 with VFP instructions; `fpu = "soft"` builds them for ARMv5 with floating point in
+gosym builds programs for ARMv5TE with VFPv2 instructions; `fpu = "soft"` builds them for ARMv5 with floating point in
 software, as before. `GOSYM_FPU=soft` (environment) overrides `gosym.toml`, for comparisons.
 
 - Calling convention: floats are still passed in core registers ("softfp", Symbian's EABI and GCCE's code). TinyGo's
-  `GOARM=6` target is hard-float (`musleabihf`); gosym changes the IR's target triple to `musleabi` and runs `llc`
-  with `-float-abi=soft`. C and C++ code of the program (`sources`) stays as GCCE builds it.
+  `GOARM=6` target is ARMv6, hard-float (`musleabihf`); gosym changes the IR's target triple to
+  `armv5te-unknown-linux-musleabi` (and `+armv6` to `+armv5te` in the target features) and runs `llc` with
+  `-float-abi=soft`.
+- Why ARMv5TE and not ARMv6: LLVM uses LDREXD/STREXD for 64-bit atomics on any ARMv6, but they came with ARMv6K; the
+  ARM1136 (plain ARMv6) has none. The first ARMv6 builds (2026-12-16, a few hours) crashed with an undefined
+  instruction in `net/http` (found with gocrash). On ARMv5TE atomics are calls to `native.c`'s `__sync_*` functions,
+  as in `soft` builds. The ARMv6 integer instructions are given up; VFPv2 is the same. C and C++ code of the program (`sources`) stays as GCCE builds it.
 - Goroutines: TinyGo's ARM goroutine switch saves r4-r11 only. Patch 10 (`runtime/tinygo-patches.sh`) also saves the
   callee-saved VFP registers d8-d15; the first frame of a goroutine has room for them in every build.
 - Kernel drivers (`kind = "ldd"`, `"kext"`) are always `soft`: kernel threads have no VFP context.
@@ -1121,6 +1175,7 @@ the whole idle phone on qembian's kernel: 99.3% in the kernel's Null thread. No 
 | `runtime/tls-cache.go` | Native backend: replaces `crypto/tls/cache.go` in the private TinyGo root (Go's real `crypto/tls`) |
 | `runtime/modpatches/` | Native backend: patches to third-party Go modules for TinyGo (grpc-go, protobuf-go), applied at build time |
 | `runtime/tinygo-patches.sh` | Native backend: the changes to TinyGo in the private root: Go's real `crypto/tls`, the list of all goroutines (`internal/task.allTasks`), the Go heap committed on demand (`runtime/heap_gosym.go`), d8-d15 in the goroutine switch (section "Floating point") |
+| `runtime/heap_gosym.go` | Native backend: the Go heap committed on demand, the goroutine stack report at the end (patches 9 and 11) |
 | `runtime/vfp-fminmax.ll` | `fpu = "vfp"`: Go's `min` and `max` of float64, which LLVM 20 cannot compile for VFP (section "Floating point") |
 | `gdb/gosym.py` | gdb extension: `info goroutines`, `goroutine N bt`, `go-global`, Go value printers (loaded by `gosym debug`) |
 | `runtime/alloca.h` | Open C has no `alloca.h` |

@@ -1,0 +1,9 @@
+# workload: TLS handshakes and crypto primitives timed, JSON and an HTTP request, with the deepest goroutine stack
+# use after each part (README "Goroutine stacks", "TLS speed"). testkey-rsa2048.pem is a test key for the
+# in-process server only.
+name = "workload"
+uid3 = "0xe5800ae3"
+compiler = "tinygo-native"
+console = false
+http = "go"                 # no system HTTP: keeps TinyGo's smaller net/http
+version = "1.0.0"
