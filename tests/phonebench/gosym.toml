@@ -1,0 +1,10 @@
+# phonebench: CPU benchmarks for the real 5800 as an app with a menu icon; results in C:\Data\gobench\<name>.txt.
+# variants.sh builds it in variants (code generation options) to compare them in clock time on the phone.
+name = "phonebench"
+uid3 = "0xe5800be0"
+compiler = "tinygo-native"
+capabilities = []
+ui = true
+http = "go"
+heap_mb = 64
+version = "1.0.0"

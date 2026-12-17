@@ -30,6 +30,7 @@
 #                    when they are set already)
 #   OPENC_EPOCROOT   the S60 SDK tree with Open C 1.7 (epoc32/include/stdapis) that symdev builds against
 #   QEMBIAN          a qembian checkout (run, install, metrics, debug)
+#   GOSYM_OPT        TinyGo -opt level of a native build (default 2; comparisons)
 #   QEMBIAN_DEVICE   its device profile (default nokia-5800-rm356@60.0.003); GOSYM_SEED: a run to seed new
 #                    sessions from (sydb start --seed), optional
 # Details: README.md.
@@ -332,7 +333,7 @@ go_to_native() {
   fi
   local tgroot; tgroot=$(tinygo_root "$tg" "$go" "$nethttp")
   # debug = true: keep DWARF (gdb through sydb dbg, section "Debugging" of README.md) and optimise less.
-  local dbg=(-opt=2 -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
+  local dbg=(-opt=${GOSYM_OPT:-2} -no-debug); [ "$DEBUG" = true ] && dbg=(-opt=1)
   local bi; bi=$(build_info_ldflags "$tg" "$go")
   local mpf; mpf=$(modpatch_goflags "$go") || exit 1
   local goarm=5; [ "$FPU" = vfp ] && goarm=6   # GOARM=6: VFP code (TinyGo: armv6-unknown-linux-musleabihf; made ARMv5TE below)

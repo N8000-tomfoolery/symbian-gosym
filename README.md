@@ -500,8 +500,9 @@ runner). Run it before a push.
 
 On the phone, by hand: `tests/workload` (TLS, crypto, JSON and HTTP timings with the stack use; sections "TLS speed"
 and "Goroutine stacks"), `tests/vfp` (floating point results against `GOSYM_FPU=soft`, `vfptest soak SECONDS` for two at
-once) and `tests/heap` (free RAM and Go heap while it allocates; sections "Floating point" and "Memory"). The
-`compile` suite builds both.
+once), `tests/heap` (free RAM and Go heap while it allocates; sections "Floating point" and "Memory") and
+`tests/phonebench` (build variants timed on a real phone; section "Speed on the real 5800"). The `compile` suite
+builds them.
 
 Tests of your own projects: `gosym test DIR` and `gosym test DIR --arm`. Both test the Go side: gosym's packages use
 their desktop stand-ins, so Symbian calls return KErrNotSupported (-5). `--arm` adds what differs from Go on the
@@ -554,6 +555,48 @@ wasm numbers are after the aligned-access fix in `runtime/symbian-wasm.h` (befor
 go wasm sha256 34856 ms and sort 7554 ms;
 every wasm memory access was a call to Open C's `memcpy`). TinyGo on wasm has a very slow GC and sort here;
 the full Go runtime on wasm does not (79 ms GC), so that part is specific to TinyGo's wasm runtime (not analysed).
+
+### Speed on the real 5800 (2026-12-17)
+
+`tests/phonebench` is an app with a menu icon (no command line needed on a real phone): it times integer, memory,
+float, crypto and TLS work, shows the result and appends it to `C:\Data\gobench\<name>.txt` (MTP: `phone/gobench`).
+`tests/phonebench/variants.sh` builds it once per code generation variant, each as its own app; when one ends it starts
+the next (`apps.Start`), and `C:\Data\gobench\rounds` sets how often the chain runs, so one tap measures all, also
+with the screen locked. `tests/phonebench/compare.py pb_base.txt pb_tune.txt ...` puts them side by side. Each item
+reports the fastest of 5 batches of at least 300 ms (clock: the nanokernel tick, 1 ms).
+
+Real 5800 (RM-356, v60.0.003, ARM1136 at 369 MHz [unverified: clock not measured]), 3 to 4 runs per variant, median
+of the runs, ms:
+
+| Item | base (`-opt=2`, VFP) | `GOSYM_TUNE=arm1136jf-s` | `GOSYM_OPT=s` | `GOSYM_FPU=soft` | qembian (base) |
+|---|---|---|---|---|---|
+| fib(25) | 6.8 | -0.6% | +0.3% | -0.6% | 1.9 |
+| sha256 1 MB | 156 | -0.6% | -1.3% | +5.1% | 12 |
+| sort 50k ints | 38.3 | -2.4% | +1.3% | -3.8% | 7.9 |
+| float loop 20k (sqrt, mul, add) | 2.8 | -0.3% | -0.3% | **+467%** | 0.53 |
+| matmul 48x48 float64 | 4.3 | **+29%** | -0.5% | **+394%** | 1.2 |
+| x25519 keygen+ecdh | 26.5 | 0.0% | +8.1% | +2.5% | 7.6 |
+| mlkem768 keygen+enc+dec | 19.5 | -5.4% | -1.4% | +0.5% | 5.1 |
+| rsa2048 sign | 278 | -10.1% | -2.5% | -9.4% | 30 |
+| aes128-gcm seal 64 KB | 22.8 | +1.8% | +1.8% | +9.9% | 3.9 |
+| chacha20-poly1305 seal 64 KB | 8.2 | -1.0% | +6.1% | +3.8% | 0.9 |
+| TLS 1.3 handshake, Go default (ML-KEM), both sides | 117 | -5.3% | +5.3% | -0.7% | 28 |
+| TLS 1.3 handshake, X25519, both sides | 92 | -5.7% | +5.7% | -1.4% | 23 |
+| TLS 1.3 resumed, both sides | 45 | -0.2% | +5.8% | +2.1% | 14 |
+
+- VFP (the default) runs on the real phone: float code is 5 to 6 times faster than `fpu = "soft"`. phonebench does
+  not compare the results (`tests/vfp` does; not run on the real phone yet).
+- `GOSYM_TUNE=arm1136jf-s` stays off. It is not a clear gain: -5 to -10% for bignum and TLS, but +29% for the matrix
+  product. Code that is the same in both builds also moves by up to 10%: `fpu = "soft"` makes RSA 9% faster although
+  RSA has no float code [inferred: code placement in the caches]. Differences below about 10% are not significant.
+- `-opt=s` gives a 13% smaller package (972 KB against 1124 KB) and code 0 to 8% slower. `-opt=2` stays.
+- `GOSYM_ARCH=armv6` (with `GOSYM_LOWER_ATOMIC=1`) ends at start on the real phone. It has no ARMv6K instruction
+  (no LDREX/STREX/CLREX). [inferred] Unaligned loads, which LLVM uses for ARMv6 and which work in QEMU, fault on the
+  phone. gosym stays at ARMv5TE.
+- The real CPU is 3.5 times slower than qembian for calls (fib), and 6 to 13 times slower for memory and table-heavy
+  code (sha256, AES, ChaCha20, RSA). Use qembian timings only to compare builds.
+- Throughput for a TLS client on the phone: ChaCha20-Poly1305 8 MB/s, AES-128-GCM 2.9 MB/s, SHA-256 6.7 MB/s.
+  Go's TLS client prefers ChaCha20 on ARM without AES instructions [inferred from Go's cipher suite order].
 
 ## Goroutine stacks (native backend)
 
