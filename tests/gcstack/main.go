@@ -5,6 +5,11 @@
 // goroutines. Before the patch, the stale contents of ended goroutines' stacks kept old connections reachable and the
 // heap grew by about 0.9 MB per connection; with the patch and gc = "precise" it stays flat.
 //
+// The first connections can grow the heap without a leak: TinyGo's sync.Pool never drops items, so quic-go's packet
+// buffer pool keeps its high-water mark, and that depends on timing (a slow CI runner reached about 520 KB in two
+// steps, then stayed flat). So the growth counts from connection `baseline`, and enough connections follow that a
+// real leak is far above maxGrowth (README "Tests": without the patch, 1158 KB from connection 2 to 6).
+//
 // It prints the heap after each connection and ends with PASS or FAIL (exit status 1).
 package main
 
@@ -32,9 +37,10 @@ import (
 )
 
 const (
-	connections = 6
+	connections = 10
+	baseline    = 4         // the growth counts from the heap after this connection (warm-up before it)
 	requests    = 3         // per connection
-	maxGrowth   = 512 << 10 // allowed heap growth from connection 2 to the last (bytes)
+	maxGrowth   = 512 << 10 // allowed heap growth from connection baseline to the last (bytes)
 )
 
 // memConn is one end of an in-memory packet pair (a UDP socket for quic-go).
@@ -162,12 +168,12 @@ func main() {
 		after = append(after, h)
 		fmt.Printf("connection %d: heap %d KB, goroutines %d\n", round, h/1024, runtime.NumGoroutine())
 	}
-	growth := int64(after[len(after)-1]) - int64(after[1])
+	growth := int64(after[len(after)-1]) - int64(after[baseline-1])
 	if growth > maxGrowth {
-		fmt.Printf("FAIL: the heap grew %d KB from connection 2 to %d (allowed %d KB)\n", growth/1024, connections, maxGrowth/1024)
+		fmt.Printf("FAIL: the heap grew %d KB from connection %d to %d (allowed %d KB)\n", growth/1024, baseline, connections, maxGrowth/1024)
 		os.Exit(1)
 	}
 	size, deepest, _ := taskStackStats()
 	fmt.Printf("goroutine stacks: %d of %d bytes used at most (HTTP/3 client and server, QUIC, TLS 1.3)\n", deepest, size)
-	fmt.Printf("PASS: heap growth %d KB from connection 2 to %d (allowed %d KB)\n", growth/1024, connections, maxGrowth/1024)
+	fmt.Printf("PASS: heap growth %d KB from connection %d to %d (allowed %d KB)\n", growth/1024, baseline, connections, maxGrowth/1024)
 }
