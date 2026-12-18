@@ -1,0 +1,119 @@
+# gosym compile check for a Go project that targets Symbian (another repository's CI).
+#
+#   - uses: actions/checkout@<sha>
+#   - uses: N8000-tomfoolery/symbian-gosym@<sha or tag>
+#     with:
+#       project: .          # the directory with gosym.toml
+#       go-test: true       # optional: go test on the PC (gosym test)
+#
+# What it does: installs Nix (when the runner has none), pins nixpkgs to the revision in .github/nixpkgs-rev (the
+# TinyGo and LLVM versions gosym's patches are made for), points the project's `replace gosym/symbian` at this
+# action's copy of the packages, and runs `gosym compile`: the Go part of the program for the phone (native: an ARM
+# object; wasm: C). It does not link an EXE or make a .sisx: that needs GCCE and the S60 SDK (README "Requirements").
+#
+# The project's go.mod is changed in the runner's checkout only (go mod edit -replace); nothing is committed.
+# Inputs reach the scripts through `env:` only, never as `${{ }}` inside them (script injection).
+name: gosym compile
+description: Compile a Go project for Symbian 9.4 (S60 5th Edition) with gosym; a CI check without the S60 SDK.
+branding:
+  icon: smartphone
+  color: blue
+
+inputs:
+  project:
+    description: The Go project directory with gosym.toml, relative to the workspace.
+    default: .
+  compiler:
+    description: Override gosym.toml's compiler (tinygo-native, tinygo or go). Empty means gosym.toml.
+    default: ''
+  go-test:
+    description: Also run `gosym test` (go test of the project on the PC; Symbian calls return KErrNotSupported).
+    default: 'false'
+  arm-test:
+    description: Also run `gosym test --arm` (the tests as TinyGo binaries for 32-bit ARM under qemu-arm).
+    default: 'false'
+  nixpkgs-rev:
+    description: nixpkgs revision for Go, TinyGo and LLVM. Empty means gosym's pinned revision (.github/nixpkgs-rev).
+    default: ''
+  install-nix:
+    description: Install Nix first. Set to false when an earlier step installed it.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Nix
+      if: inputs.install-nix == 'true'
+      uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+    - name: Pin nixpkgs
+      shell: bash
+      env:
+        REV: ${{ inputs.nixpkgs-rev }}
+      run: |
+        set -euo pipefail
+        [ -n "$REV" ] || REV=$(tr -d '[:space:]' < "$GITHUB_ACTION_PATH/.github/nixpkgs-rev")
+        case $REV in *[!0-9a-f]*|'') echo "nixpkgs-rev must be a commit hash, not '$REV'"; exit 1;; esac
+        nix registry add nixpkgs "github:NixOS/nixpkgs/$REV"
+        echo "nixpkgs $REV: go $(nix eval --raw nixpkgs#go.version), tinygo $(nix eval --raw nixpkgs#tinygo.version)"
+        echo "GOSYM_NIXPKGS_REV=$REV" >> "$GITHUB_ENV"
+
+    - name: Key for the Go and TinyGo caches
+      id: key
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+      run: |
+        set -euo pipefail
+        h=$( (cd "$GITHUB_ACTION_PATH" && find gosym runtime go -type f -not -path '*/build/*' -print0 | sort -z | xargs -0 sha256sum; \
+              cat "$GITHUB_WORKSPACE/$PROJECT/go.sum" 2>/dev/null || true) | sha256sum | cut -c1-16)
+        echo "key=gosym-${RUNNER_OS}-${GOSYM_NIXPKGS_REV:0:12}-$h" >> "$GITHUB_OUTPUT"
+        echo "prefix=gosym-${RUNNER_OS}-${GOSYM_NIXPKGS_REV:0:12}-" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the Go and TinyGo caches
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/go/pkg/mod
+          ~/.cache/go-build
+          ~/.cache/tinygo
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
+
+    - name: Point gosym/symbian at this action
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE/$PROJECT"
+        [ -f gosym.toml ] || { echo "no gosym.toml in $PROJECT"; exit 1; }
+        if grep -q 'gosym/symbian' go.mod 2>/dev/null; then
+          nix shell nixpkgs#go -c go mod edit -replace "gosym/symbian=$GITHUB_ACTION_PATH/go/symbian"
+          grep -n 'gosym/symbian' go.mod
+        fi
+
+    - name: gosym compile
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        COMPILER: ${{ inputs.compiler }}
+      run: |
+        set -euo pipefail
+        args=("$GITHUB_WORKSPACE/$PROJECT")
+        [ -z "$COMPILER" ] || args+=(--compiler "$COMPILER")
+        bash "$GITHUB_ACTION_PATH/gosym" compile "${args[@]}"
+
+    - name: gosym test (PC)
+      if: inputs.go-test == 'true'
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+      run: bash "$GITHUB_ACTION_PATH/gosym" test "$GITHUB_WORKSPACE/$PROJECT"
+
+    - name: gosym test --arm (qemu-arm)
+      if: inputs.arm-test == 'true'
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+      run: bash "$GITHUB_ACTION_PATH/gosym" test "$GITHUB_WORKSPACE/$PROJECT" --arm

@@ -496,7 +496,7 @@ runner). Run it before a push.
 | `arm` | the packages' tests as TinyGo binaries for 32-bit ARM under qemu-arm (`gosym test --arm`) |
 | `compile` | `gosym compile` of every example and tool: TinyGo with gosym's patches to an ARM object, and wasm2c |
 | `host` | the wasm backend end to end on the PC: `examples/gowasm` through wasm2c and gcc, run |
-| `gcstack` | `tests/gcstack`: an HTTP/3 client and server in one process, 32-bit ARM under qemu-arm, 6 QUIC connections; fails when the heap grows more than 512 KB (patch 6). Without patch 6 it grows 1158 KB, with it 1 KB |
+| `gcstack` | `tests/gcstack`: an HTTP/3 client and server in one process, 32-bit ARM under qemu-arm, 10 QUIC connections; fails when the heap grows more than 512 KB from connection 4 to 10 (patch 6). Measured with 6 connections, from connection 2: without patch 6 it grew 1158 KB, with it 1 KB. Connections 1 to 4 are a warm-up: TinyGo's `sync.Pool` keeps its high-water mark, and on a slow runner quic-go's buffer pool grew about 520 KB there |
 
 On the phone, by hand: `tests/workload` (TLS, crypto, JSON and HTTP timings with the stack use; sections "TLS speed"
 and "Goroutine stacks"), `tests/vfp` (floating point results against `GOSYM_FPU=soft`, `vfptest soak SECONDS` for two at
