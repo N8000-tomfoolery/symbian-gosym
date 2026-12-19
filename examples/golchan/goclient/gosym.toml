@@ -1,0 +1,8 @@
+# A Go client of the golchan driver (../): the checks of ../client, written with gosym/symbian/kdriver's
+# LogicalChannel (RBusLogicalChannel for Go), plus goroutines that run while a DoRequest waits.
+name = "golchang"
+uid3 = "0xe5800ae6"
+compiler = "tinygo-native"
+capabilities = ["WriteDeviceData"]   # the driver renames devices only for callers with it
+console = false
+version = "1.0.0"

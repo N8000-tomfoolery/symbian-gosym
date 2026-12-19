@@ -248,3 +248,51 @@ f=$src/runtime/mstats.go
 own "$f"
 perl -0pi -e 's{(\n\tTotalAlloc uint64\n)}{$1\n\t// NumGC is the number of completed GC cycles (gosym, patch 12).\n\tNumGC uint32\n}' "$f"
 grep -q 'NumGC uint32' "$f" || fail "mstats.go: MemStats not patched (12)"
+# 13. File system details of Symbian (README "Files"). (a) os.Chtimes: TinyGo's is a stub ("not yet implemented");
+#     this is upstream Go's, through syscall.UtimesNano (utimensat, which runtime/native.c gives to Open C's utime).
+#     (b) os.IsPathSeparator also accepts '\', Symbian's separator, as Windows does: os.MkdirAll and os.RemoveAll then
+#     find the parents of a path such as C:\Data\a\b. Go's path/filepath keeps '/' (filepath.Join gives C:\Data/x,
+#     which Open C accepts too).
+f=$src/os/file_posix.go
+own "$f"
+perl -0pi -e 's{// Chtimes is a stub, not yet implemented\nfunc Chtimes\(name string, atime time\.Time, mtime time\.Time\) error \{\n\treturn ErrNotImplemented\n\}\n}{// Chtimes: os/chtimes_gosym_*.go (gosym, patch 13)\n}' "$f"
+grep -q 'Chtimes: os/chtimes_gosym' "$f" || fail "file_posix.go: Chtimes not moved (13)"
+# the native backend (GOOS linux) has upstream Go's syscall package; the wasm backend (wasip1) TinyGo's, without
+# UtimesNano: there Chtimes stays the stub
+cat > "$src/os/chtimes_gosym_linux.go" <<'GO'
+//go:build linux
+
+package os
+
+import (
+	"syscall"
+	"time"
+)
+
+// Chtimes changes the access and modification times of the named file (gosym, patch 13: upstream Go's).
+func Chtimes(name string, atime time.Time, mtime time.Time) error {
+	var utimes [2]syscall.Timespec
+	utimes[0] = syscall.NsecToTimespec(atime.UnixNano())
+	utimes[1] = syscall.NsecToTimespec(mtime.UnixNano())
+	if e := syscall.UtimesNano(name, utimes[0:]); e != nil {
+		return &PathError{Op: "chtimes", Path: name, Err: e}
+	}
+	return nil
+}
+GO
+cat > "$src/os/chtimes_gosym_other.go" <<'GO'
+//go:build !linux
+
+package os
+
+import "time"
+
+// Chtimes is a stub, not yet implemented (TinyGo's; gosym, patch 13)
+func Chtimes(name string, atime time.Time, mtime time.Time) error {
+	return ErrNotImplemented
+}
+GO
+f=$src/os/path_unix.go
+own "$f"
+perl -0pi -e 's{func IsPathSeparator\(c uint8\) bool \{\n\treturn PathSeparator == c\n\}}{func IsPathSeparator(c uint8) bool {\n\treturn PathSeparator == c || c == '"'"'\\\\'"'"' // gosym (patch 13): Symbian paths use backslashes\n}}' "$f"
+grep -q "gosym (patch 13): Symbian paths use backslashes" "$f" || fail "path_unix.go: IsPathSeparator not patched (13)"

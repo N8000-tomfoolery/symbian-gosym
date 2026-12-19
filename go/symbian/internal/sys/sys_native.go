@@ -20,6 +20,7 @@ int gs_prop_attach(unsigned cat, unsigned key);
 int gs_prop_subscribe(int h);
 void gs_prop_close(int h);
 int gs_srv_start(const char *name, int len);
+int gs_srv_start_sharing(const char *name, int len, int sharing);
 int gs_srv_next(int id, int *session, int *fn, int *slot);
 int gs_msg_int(int s, int i);
 int gs_msg_deslen(int s, int i);
@@ -35,6 +36,15 @@ int gs_ses_connect(const char *name, int len, int major, int minor, int build, i
 void gs_ses_close(int h);
 int gs_ses_call(int h, int fn, const int *kind, const int *val, const unsigned *ptr, const int *len);
 int gs_proc_start(const char *exe, int elen, const char *args, int alen);
+int gs_proc_kill(const char *pat, int plen, int reason);
+int gs_proc_spawn(const char *exe, int elen, const char *args, int alen);
+int gs_proc_run(const char *exe, int elen, const char *args, int alen, int *type, int *reason);
+void *gs_backup_start(int flag, int *err);
+int gs_backup_end(void *op, int flag, int abort);
+int gs_backup_running(void);
+int gs_fs_start(int op, const char *name, int len, const char *ext, int extLen, int drive, int a, int b, char *out,
+                int outMax, long long *sizes, unsigned *uid, int *ints);
+int gs_proc_find(const char *pat, int plen, char *out, int max);
 void gs_proc_rendezvous(int err);
 int gs_proc_rec_size(void);
 unsigned gs_wakeups(void);
@@ -102,7 +112,10 @@ void gs_cm_close(void);
 */
 import "C"
 
-import "unsafe"
+import (
+	"time"
+	"unsafe"
+)
 
 // Supported is true when the Symbian services are there (a gosym native build).
 const Supported = true
@@ -152,6 +165,11 @@ func PropClose(h int)                { C.gs_prop_close(C.int(h)) }
 func SrvStart(name string) int {
 	p, n := cstr(name)
 	return int(C.gs_srv_start(p, n))
+}
+
+func SrvStartSharing(name string, sharing int) int {
+	p, n := cstr(name)
+	return int(C.gs_srv_start_sharing(p, n, C.int(sharing)))
 }
 
 // SrvNext returns (1, session, fn, slot) for an event, 0 when none is queued, or an error code.
@@ -384,3 +402,163 @@ func AppStart(uid uint32, args string) int {
 	return int(C.gs_app_start(C.uint(uid), a, an))
 }
 func AppTask(uid uint32, op int) int { return int(C.gs_app_task(C.uint(uid), C.int(op))) }
+
+func ProcKill(pattern string, reason int) int {
+	p, pn := cstr(pattern)
+	return int(C.gs_proc_kill(p, pn, C.int(reason)))
+}
+
+func ProcSpawn(exe, args string) int {
+	e, en := cstr(exe)
+	a, an := cstr(args)
+	return int(C.gs_proc_spawn(e, en, a, an))
+}
+
+func ProcRun(exe, args string) (exitType, reason, err int) {
+	e, en := cstr(exe)
+	a, an := cstr(args)
+	var t, r C.int
+	err = int(C.gs_proc_run(e, en, a, an, &t, &r))
+	return int(t), int(r), err
+}
+
+// File server administration (runtime/fsglue.cpp). Each call runs on a worker thread and is awaited here, so the
+// program's goroutines keep running: the file server may call back into this program meanwhile (a block device it
+// serves, gosym/symbian/blockdev).
+const (
+	fsAdd = iota
+	fsRemove
+	fsMount
+	fsExt
+	fsMountExt
+	fsFinalise
+	fsDismount
+	fsNotifyDismount
+	fsName
+	fsDrive
+	fsVolume
+	fsExtName
+	fsOpenFiles
+)
+
+type fsArgs struct {
+	name, ext string
+	drive     int
+	a, b      int
+	out       []byte
+	sizes     *[2]C.longlong
+	uid       *C.uint
+	ints      *[3]C.int
+}
+
+func fsRun(op int, x fsArgs) int {
+	n, nl := cstr(x.name)
+	e, el := cstr(x.ext)
+	var out *C.char
+	if len(x.out) > 0 {
+		out = (*C.char)(unsafe.Pointer(&x.out[0]))
+	}
+	var sizes *C.longlong
+	if x.sizes != nil {
+		sizes = &x.sizes[0]
+	}
+	var ints *C.int
+	if x.ints != nil {
+		ints = &x.ints[0]
+	}
+	id := int(C.gs_fs_start(C.int(op), n, nl, e, el, C.int(x.drive), C.int(x.a), C.int(x.b), out, C.int(len(x.out)),
+		sizes, x.uid, ints))
+	if id < 0 {
+		return id
+	}
+	r, _ := Await(id, time.Time{})
+	ReqRelease(id)
+	return r
+}
+
+func FsAdd(name string) int    { return fsRun(fsAdd, fsArgs{name: name}) }
+func FsRemove(name string) int { return fsRun(fsRemove, fsArgs{name: name}) }
+func FsMount(name string, drive int, sync bool) int {
+	return fsRun(fsMount, fsArgs{name: name, drive: drive, a: b2i(sync)})
+}
+func FsDismount(name string, drive int) int {
+	return fsRun(fsDismount, fsArgs{name: name, drive: drive})
+}
+func FsExt(op int, name string, drive int) int {
+	return fsRun(fsExt, fsArgs{name: name, drive: drive, a: op})
+}
+func FsMountExt(name, ext string, drive int, sync bool) int {
+	return fsRun(fsMountExt, fsArgs{name: name, ext: ext, drive: drive, a: b2i(sync)})
+}
+func FsFinalise(drive, mode int) int { return fsRun(fsFinalise, fsArgs{drive: drive, a: mode}) }
+func FsNotifyDismount(drive, mode, timeoutMs int) int {
+	return fsRun(fsNotifyDismount, fsArgs{drive: drive, a: mode, b: timeoutMs})
+}
+func FsName(drive int) (string, int) {
+	b := make([]byte, 256)
+	r := fsRun(fsName, fsArgs{drive: drive, out: b})
+	if r < 0 {
+		return "", r
+	}
+	return string(b[:r]), 0
+}
+func FsDrive(drive int) (typ, driveAtt, mediaAtt, err int) {
+	var o [3]C.int
+	err = fsRun(fsDrive, fsArgs{drive: drive, ints: &o})
+	return int(o[0]), int(o[1]), int(o[2]), err
+}
+func FsVolume(drive int) (name string, size, free int64, uid uint32, err int) {
+	var sz [2]C.longlong
+	var u C.uint
+	b := make([]byte, 256)
+	r := fsRun(fsVolume, fsArgs{drive: drive, out: b, sizes: &sz, uid: &u})
+	if r < 0 {
+		return "", 0, 0, 0, r
+	}
+	return string(b[:r]), int64(sz[0]), int64(sz[1]), uint32(u), 0
+}
+
+func FsExtName(drive, pos int) (string, int) {
+	b := make([]byte, 256)
+	r := fsRun(fsExtName, fsArgs{drive: drive, a: pos, out: b})
+	if r < 0 {
+		return "", r
+	}
+	return string(b[:r]), 0
+}
+
+func FsOpenFiles() (string, int) {
+	b := make([]byte, 16384)
+	r := fsRun(fsOpenFiles, fsArgs{out: b})
+	if r < 0 {
+		return "", r
+	}
+	return string(b[:r]), 0
+}
+
+// BackupStart starts a backup operation (bafl); op is 0 on error.
+func BackupStart(flag int) (uintptr, int) {
+	var e C.int
+	p := C.gs_backup_start(C.int(flag), &e)
+	return uintptr(p), int(e)
+}
+
+func BackupEnd(op uintptr, flag int, abort bool) int {
+	return int(C.gs_backup_end(unsafe.Pointer(op), C.int(flag), C.int(b2i(abort))))
+}
+
+func BackupRunning() int { return int(C.gs_backup_running()) }
+
+func b2i(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func ProcFind(pattern string) string {
+	p, pn := cstr(pattern)
+	b := make([]byte, 4096)
+	n := C.gs_proc_find(p, pn, (*C.char)(unsafe.Pointer(&b[0])), C.int(len(b)))
+	return string(b[:int(n)])
+}

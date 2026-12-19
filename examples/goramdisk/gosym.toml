@@ -1,0 +1,9 @@
+# goramdisk: a RAM disk under Nokia's FAT on a drive with gosym/symbian/blockdev (README "Block devices"): serve,
+# mount, use through os, unmount, check the RAM disk. Needs goblk.fxt in \sys\bin (gosym bridge goblk).
+# DiskAdmin: mounting and dismounting.
+name = "goramdisk"
+uid3 = "0xe5800af8"
+compiler = "tinygo-native"
+capabilities = ["DiskAdmin"]
+console = true
+version = "1.0.0"

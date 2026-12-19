@@ -125,3 +125,93 @@ func profStart(period, samples int) int    { return KErrNotSupported }
 func profRead(buf []uint32) int            { return 0 }
 func profStop()                            {}
 func profStatus() (uint32, uint32, uint32) { return 0, 0, 0 }
+
+// ---- logical channels on the PC (go test): InjectMessage queues a message as a client call would; client memory
+// is not there (every Thread call fails with KErrNotSupported), taken requests complete into the channel that
+// InjectMessage returns as reasons after the message's own result. ----
+
+type hostMsg struct {
+	m   *Message
+	ch  uint32
+	dev int
+}
+
+var (
+	hostMsgs    = make(chan hostMsg, 16)
+	hostResults = map[uint32]chan int{}
+	hostReqs    = map[uint32]chan int{}
+)
+
+// InjectMessage queues a message for ServeChannels (PC tests only): channel ch of device dev, message id and
+// arguments, info for ECreateMsg. The returned channel gets the message's result, then (for a DoRequest the driver
+// took) the request's completion reason.
+func InjectMessage(ch uint32, dev, id int, args [3]uint32, info []byte) <-chan int {
+	res := make(chan int, 2)
+	mu.Lock()
+	nextH++
+	h := nextH
+	hostResults[h] = res
+	mu.Unlock()
+	hostMsgs <- hostMsg{&Message{Id: id, Arg: args, h: h, in: info}, ch, dev}
+	return res
+}
+
+var hostPending *hostMsg
+
+func waitMsg() { hm := <-hostMsgs; hostPending = &hm }
+
+func takeMsg() (*Message, uint32, int, bool) {
+	if hm := hostPending; hm != nil {
+		hostPending = nil
+		return hm.m, hm.ch, hm.dev, true
+	}
+	select {
+	case hm := <-hostMsgs:
+		return hm.m, hm.ch, hm.dev, true
+	default:
+		return nil, 0, 0, false
+	}
+}
+
+func msgComplete(h uint32, result int) {
+	mu.Lock()
+	res := hostResults[h]
+	delete(hostResults, h)
+	mu.Unlock()
+	if res != nil {
+		res <- result
+	}
+}
+
+func lreqTake(h uint32) uint32 {
+	mu.Lock()
+	defer mu.Unlock()
+	if res := hostResults[h]; res != nil {
+		hostReqs[h] = res
+		return h
+	}
+	return 0
+}
+
+func lreqComplete(h uint32, reason int) int {
+	mu.Lock()
+	res := hostReqs[h]
+	delete(hostReqs, h)
+	mu.Unlock()
+	if res == nil {
+		return KErrNotFound
+	}
+	res <- reason
+	return KErrNone
+}
+
+func clientMem(kind int, h uint32, op int, addr uint32, b []byte, offset, mode int) int {
+	return KErrNotSupported
+}
+
+// No kernel objects on the PC.
+func objOpen(c int, name string) (uint32, int) { return 0, KErrNotSupported }
+func objName(obj uint32) string                { return "" }
+func objSetName(obj uint32, name string) int   { return KErrNotSupported }
+func clientName(kind int, h uint32) string     { return "" }
+func propDelete(category, key uint32) int      { return KErrNotSupported }

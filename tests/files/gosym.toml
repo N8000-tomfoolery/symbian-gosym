@@ -1,0 +1,7 @@
+# filetest: Go's file calls on the phone (README "Files"): read and write, ReadAt/WriteAt, Truncate, Sync, Chtimes,
+# MkdirAll/RemoveAll with '\' and '/' paths. Works in C:\Data\gosymfiletest and removes it again.
+name = "filetest"
+uid3 = "0xe5800af4"
+compiler = "tinygo-native"
+console = false
+version = "1.0.0"

@@ -1,0 +1,7 @@
+# The user-side test client of the golchan driver (../): plain RBusLogicalChannel calls (symbian/client.cpp).
+name = "golchanc"
+uid3 = "0xe5800ae5"
+compiler = "tinygo-native"
+console = false
+sources = ["symbian/client.cpp"]
+version = "1.0.0"

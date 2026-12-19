@@ -1,0 +1,13 @@
+# gosym project file (../../README.md, sections "Kernel drivers" and "Logical channels"). A kernel driver whose
+# channels follow Symbian's DLogicalChannel model: clients use plain RBusLogicalChannel calls. Client: client/.
+name = "golchan"
+uid3 = "0xe5800ae4"
+kind = "ldd"
+compiler = "tinygo-native"
+kheap_kb = 2048
+kchannel = "logical"                       # DLogicalChannel messages (kernel.ServeChannels)
+kdevices = ["GoLChan", "GoLChan.Two", "GoLChan.Spare"]   # logical device names (DoCreate's aDevice); the first is device 0
+kversion = "2.1.0"                         # the devices' iVersion
+kunits = "0x3"                             # units 0 and 1 (KDeviceAllowUnit, iUnitsMask)
+kinfo = true                               # an info descriptor is allowed (KDeviceAllowInfo)
+version = "1.0.0"

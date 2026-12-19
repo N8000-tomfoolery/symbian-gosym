@@ -24,6 +24,7 @@ func PropAttach(cat, key uint32) int                               { return notS
 func PropSubscribe(h int) int                                      { return notSupported }
 func PropClose(h int)                                              {}
 func SrvStart(name string) int                                     { return notSupported }
+func SrvStartSharing(name string, sharing int) int                 { return notSupported }
 func SrvNext(id int) (r, session, fn, slot int)                    { return notSupported, 0, 0, 0 }
 func MsgInt(s, i int) int                                          { return 0 }
 func MsgDesLen(s, i int) int                                       { return notSupported }
@@ -95,14 +96,34 @@ func GQueryFree(q int)                                        {}
 func GQueryKey(cmd int) int                                   { return 0 }
 func UIBackground() bool                                      { return false }
 
-func WsWake(idleS int) bool                { return false }
-func WsScreen() (w, h, r int)              { return 0, 0, notSupported }
-func WsShot(buf []byte) (w, h, r int)      { return 0, 0, notSupported }
-func WsRaw(kind, a, b int) int             { return notSupported }
-func WsChar(code int) int                  { return notSupported }
-func WsFocus() int                         { return notSupported }
-func WsGroups(ids []int32) int             { return notSupported }
-func WsGroupName(id int, buf []byte) int   { return notSupported }
-func AppList(buf []byte) int               { return notSupported }
-func AppStart(uid uint32, args string) int { return notSupported }
-func AppTask(uid uint32, op int) int       { return notSupported }
+func WsWake(idleS int) bool                                  { return false }
+func WsScreen() (w, h, r int)                                { return 0, 0, notSupported }
+func WsShot(buf []byte) (w, h, r int)                        { return 0, 0, notSupported }
+func WsRaw(kind, a, b int) int                               { return notSupported }
+func WsChar(code int) int                                    { return notSupported }
+func WsFocus() int                                           { return notSupported }
+func WsGroups(ids []int32) int                               { return notSupported }
+func WsGroupName(id int, buf []byte) int                     { return notSupported }
+func AppList(buf []byte) int                                 { return notSupported }
+func AppStart(uid uint32, args string) int                   { return notSupported }
+func AppTask(uid uint32, op int) int                         { return notSupported }
+func ProcKill(pattern string, reason int) int                { return notSupported }
+func ProcSpawn(exe, args string) int                         { return notSupported }
+func ProcRun(exe, args string) (int, int, int)               { return 0, 0, notSupported }
+func FsAdd(name string) int                                  { return notSupported }
+func FsRemove(name string) int                               { return notSupported }
+func FsMount(name string, drive int, sync bool) int          { return notSupported }
+func FsDismount(name string, drive int) int                  { return notSupported }
+func FsExt(op int, name string, drive int) int               { return notSupported }
+func FsMountExt(name, ext string, drive int, sync bool) int  { return notSupported }
+func FsFinalise(drive, mode int) int                         { return notSupported }
+func FsExtName(drive, pos int) (string, int)                 { return "", notSupported }
+func FsOpenFiles() (string, int)                             { return "", notSupported }
+func BackupStart(flag int) (uintptr, int)                    { return 0, notSupported }
+func BackupEnd(op uintptr, flag int, abort bool) int         { return notSupported }
+func BackupRunning() int                                     { return notSupported }
+func FsNotifyDismount(drive, mode, timeoutMs int) int        { return notSupported }
+func FsName(drive int) (string, int)                         { return "", notSupported }
+func FsDrive(drive int) (int, int, int, int)                 { return 0, 0, 0, notSupported }
+func FsVolume(drive int) (string, int64, int64, uint32, int) { return "", 0, 0, 0, notSupported }
+func ProcFind(pattern string) string                         { return "" }

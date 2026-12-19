@@ -10,7 +10,16 @@ unsigned int gk_ticks(void);
 int gk_tick_us(void);
 int gk_free_ram(void);
 unsigned int gk_wakeups(void);
-unsigned int gk_next(int *fn, int *inlen, int *outmax, int *source, unsigned int *caps);
+unsigned int gk_next(unsigned int sources, int *fn, int *inlen, int *outmax, int *source, unsigned int *caps);
+void gk_lmsg_info(unsigned int req, unsigned int *channel, int *device, unsigned int *args);
+unsigned int gk_lreq_take(unsigned int req);
+int gk_lreq_complete(unsigned int h, int reason);
+int gk_client_mem(int kind, unsigned int h, int op, unsigned int addr, void *buf, int len, int offset, int mode);
+int gk_client_name(int kind, unsigned int h, void *buf, int max);
+int gk_obj_open(int type, const void *name, int len, unsigned int *obj);
+int gk_obj_name(unsigned int obj, void *buf, int max);
+int gk_obj_set_name(unsigned int obj, const void *name, int len);
+int gk_prop_delete(unsigned int category, unsigned int key);
 int gk_hal(int group);
 int gk_require(int source, int fn, unsigned int mask);
 int gk_handle_args(int source, int fn, const unsigned char *types, int n);
@@ -78,7 +87,7 @@ func tickUs() int { return int(C.gk_tick_us()) }
 func take() *Request {
 	var fn, inLen, outMax, source C.int
 	var caps C.uint
-	h := C.gk_next(&fn, &inLen, &outMax, &source, &caps)
+	h := C.gk_next(3, &fn, &inLen, &outMax, &source, &caps) // sources: channel calls, HAL
 	if h == 0 {
 		return nil
 	}
@@ -259,4 +268,78 @@ func profStatus() (uint32, uint32, uint32) {
 	var t, d, tick C.uint
 	C.gk_prof_status(&t, &d, &tick)
 	return uint32(t), uint32(d), uint32(tick)
+}
+
+// ---- logical channels (channel.go) ----
+
+// takeMsg takes the next logical-channel message: the message, its channel id and device index.
+func takeMsg() (*Message, uint32, int, bool) {
+	var fn, inLen, outMax, source C.int
+	var caps C.uint
+	h := C.gk_next(4, &fn, &inLen, &outMax, &source, &caps) // source 2: logical channels
+	if h == 0 {
+		return nil, 0, 0, false
+	}
+	var ch C.uint
+	var dev C.int
+	var args [3]C.uint
+	C.gk_lmsg_info(h, &ch, &dev, &args[0])
+	m := &Message{Id: int(int32(fn)), Caps: uint32(caps), h: uint32(h)}
+	m.Arg = [3]uint32{uint32(args[0]), uint32(args[1]), uint32(args[2])}
+	if inLen > 0 { // DoCreate's info descriptor
+		m.in = make([]byte, int(inLen))
+		C.gk_read_in(h, unsafe.Pointer(&m.in[0]), inLen)
+	}
+	return m, uint32(ch), int(dev), true
+}
+
+func msgComplete(h uint32, result int) { complete(h, nil, result) }
+
+func lreqTake(h uint32) uint32 { return uint32(C.gk_lreq_take(C.uint(h))) }
+
+func lreqComplete(h uint32, reason int) int { return int(C.gk_lreq_complete(C.uint(h), C.int(reason))) }
+
+func clientMem(kind int, h uint32, op int, addr uint32, b []byte, offset, mode int) int {
+	var p unsafe.Pointer
+	if len(b) > 0 {
+		p = unsafe.Pointer(&b[0])
+	}
+	return int(C.gk_client_mem(C.int(kind), C.uint(h), C.int(op), C.uint(addr), p, C.int(len(b)), C.int(offset), C.int(mode)))
+}
+
+// waitMsg waits for the next logical-channel message (the same semaphore as calls and events).
+func waitMsg() { waitEvent() }
+
+// ---- kernel objects by name (objects.go) ----
+
+func objOpen(c int, name string) (uint32, int) {
+	var obj C.uint
+	r := C.gk_obj_open(C.int(c), unsafe.Pointer(unsafe.StringData(name)), C.int(len(name)), &obj)
+	return uint32(obj), int(r)
+}
+
+func objName(obj uint32) string {
+	var b [256]byte
+	n := C.gk_obj_name(C.uint(obj), unsafe.Pointer(&b[0]), C.int(len(b)))
+	if n <= 0 {
+		return ""
+	}
+	return string(b[:int(n)])
+}
+
+func objSetName(obj uint32, name string) int {
+	return int(C.gk_obj_set_name(C.uint(obj), unsafe.Pointer(unsafe.StringData(name)), C.int(len(name))))
+}
+
+func clientName(kind int, h uint32) string {
+	var b [256]byte
+	n := C.gk_client_name(C.int(kind), C.uint(h), unsafe.Pointer(&b[0]), C.int(len(b)))
+	if n <= 0 {
+		return ""
+	}
+	return string(b[:int(n)])
+}
+
+func propDelete(category, key uint32) int {
+	return int(C.gk_prop_delete(C.uint(category), C.uint(key)))
 }

@@ -61,8 +61,8 @@ struct TGoReq
 	{
 	TGoReq* iNext;
 	TInt iState;            // 0 queued, 1 taken by Go
-	TInt iFunction;
-	TInt iSource;           // 0 channel DoControl, 1 HAL function
+	TInt iFunction;         // calls: the function number; logical channels: the message id (TThreadMessage::iValue)
+	TInt iSource;           // ESrcCall, ESrcHal, ESrcLogical (below)
 	TUint32 iCaps;          // the caller's capabilities, bit per TCapability
 	TUint8* iIn;
 	TInt iInLen;
@@ -71,7 +71,17 @@ struct TGoReq
 	TInt iOutLen;
 	TInt iResult;
 	NFastSemaphore iDone;
+	// Logical channels (kchannel = "logical") only:
+	TUint32 iChannel;       // the channel's id (DGoLogicalChannel::iId)
+	TInt iDevice;           // the logical device's index in kdevices
+	TUint32 iArg[3];        // TThreadMessage::iArg: DoControl a1, a2; DoRequest status, a1, a2; DoCancel mask
+	DThread* iClient;       // the calling thread (it waits in a critical section while Go has the message)
+	TInt iTaken;            // DoRequest: Go took the request (gk_lreq_take); else a failure completes it here
 	};
+
+// Sources of requests; Go takes each source only once it asked for it (gConsumers), so a source nobody serves never
+// wakes the Go thread, and a client waits (at most 10 s) until the Go program is ready for it.
+enum { ESrcCall = 0, ESrcHal = 1, ESrcLogical = 2, ESrcCount = 3 };
 
 static NFastMutex gLock;           // protects gReqs and gState
 static TGoReq* gReqs;              // all requests not yet completed, oldest first
@@ -80,7 +90,7 @@ static volatile TInt gState;       // 0 starting, 1 running, 2 ended
 static volatile TInt gExitCode;
 static DThread* gGoThread;
 static volatile TUint gWakeups;
-static volatile TInt gReady;       // 1 once Go asked for its first call: its Require and HandleArgs are registered
+static volatile TUint gConsumers;  // bit per source: Go asked for it once, so its Require and HandleArgs are registered
 
 // The Go thread's supervisor stack (OnSys, below): sp near its top at GoThread entry, and the sp for OnSys calls.
 const TInt KSchedReserve = 6 * 1024;
@@ -154,6 +164,7 @@ static TUint gEvMask;              // bit per TKernelEvent
 static DKernelEventHandler* gEvHandler;
 
 static TUint DebugExc(TArmExcInfo* aInfo);   // below: kernel.Debug*
+static void FailClientReqs(TInt aReason);    // below: logical channels
 
 static TUint EventCb(TKernelEvent aEvent, TAny* a1, TAny*, TAny*)
 	{
@@ -246,13 +257,14 @@ int gk_tick_us(void) { return NKern::TickPeriod(); }
 int gk_free_ram(void) { return Kern::FreeRamInBytes(); }
 unsigned gk_wakeups(void) { return gWakeups; }
 
-// Takes the oldest queued request: returns its handle and fills in its numbers, or returns 0.
-unsigned gk_next(int* aFunction, int* aInLen, int* aOutMax, int* aSource, unsigned* aCaps)
+// Takes the oldest queued request of the sources in aSources (bit per source): returns its handle and fills in its
+// numbers, or returns 0. The first call for a source marks it served (gConsumers).
+unsigned gk_next(unsigned aSources, int* aFunction, int* aInLen, int* aOutMax, int* aSource, unsigned* aCaps)
 	{
-	gReady = 1;
 	NKern::FMWait(&gLock);
+	gConsumers |= aSources;
 	TGoReq* r = gReqs;
-	while (r && r->iState != 0)
+	while (r && (r->iState != 0 || !(aSources & (1u << r->iSource))))
 		r = r->iNext;
 	if (r)
 		{
@@ -307,7 +319,7 @@ static TInt Queued()
 	{
 	NKern::FMWait(&gLock);
 	TGoReq* r = gReqs;
-	while (r && r->iState != 0)
+	while (r && (r->iState != 0 || !(gConsumers & (1u << r->iSource))))
 		r = r->iNext;
 	TInt events = gEvCount + gCrashCount;
 	NKern::FMSignal(&gLock);
@@ -338,6 +350,7 @@ static void GoEnd(TInt aCode)
 	gExitCode = aCode;
 	Logf("Go program ended (%d); calls now return KErrDied", aCode);
 	FailAll(KErrDied);
+	FailClientReqs(KErrDied);   // asynchronous requests Go took (logical channels)
 	NKern::ThreadLeaveCS();
 	Kern::Exit(aCode);
 	}
@@ -601,8 +614,63 @@ static TInt StartGo()
 	}
 
 // Capabilities a caller needs per function (kernel.Require): [0] channel calls, [1] HAL functions; functions 0..63.
+// Logical channels: [0] is also DoControl, [2] DoRequest (by request number), [3] opening a channel (function 0).
 const TInt KReqFunctions = 64;
-static TUint32 gRequired[2][KReqFunctions];
+enum { EReqControl = 0, EReqHal = 1, EReqRequest = 2, EReqOpen = 3, EReqTables = 4 };
+static TUint32 gRequired[EReqTables][KReqFunctions];
+
+// The capabilities in aMask that the current thread lacks are checked one by one (each failure is a PlatSec
+// diagnostic): KErrPermissionDenied when one is missing.
+static TInt CheckCaps(TUint32 aMask)
+	{
+	for (TInt c = 0; c < ECapability_Limit; c++)
+		if ((aMask & (1u << c)) && !Kern::CurrentThreadHasCapability((TCapability)c))
+			return KErrPermissionDenied;
+	return KErrNone;
+	}
+
+// Waits in the caller's thread (at most 10 s) until the Go program asked for requests of aSource: before that its
+// kernel.Require and kernel.HandleArgs may not be registered, and the call would skip them. Found on Nokia's kernel,
+// where a client's first call came before the new Go thread had run [verified].
+static TInt WaitForConsumer(TInt aSource)
+	{
+	for (TInt waited = 0; !(gConsumers & (1u << aSource)); waited++)
+		{
+		if (gState == 2)
+			return KErrDied;
+		if (waited >= 1000)
+			return KErrNotReady;
+		NKern::Sleep(10000 / NKern::TickPeriod() + 1);   // about 10 ms
+		}
+	return gState == 2 ? KErrDied : KErrNone;
+	}
+
+// Queues aReq for the Go thread and waits until Go completes it (or the Go program ends: KErrDied). The caller is in
+// a critical section and aReq is on its stack.
+static void QueueAndWait(TGoReq& aReq)
+	{
+	aReq.iNext = NULL;
+	aReq.iState = 0;
+	aReq.iResult = KErrDied;
+	aReq.iDone.iCount = 0;
+	NKern::FSSetOwner(&aReq.iDone, NULL);   // NULL: the current thread
+	TBool queued = EFalse;
+	NKern::FMWait(&gLock);
+	if (gState != 2)
+		{
+		TGoReq** pp = &gReqs;
+		while (*pp)
+			pp = &(*pp)->iNext;
+		*pp = &aReq;
+		queued = ETrue;
+		}
+	NKern::FMSignal(&gLock);
+	if (queued)
+		{
+		Kern::SemaphoreSignal(*gGoSem);
+		NKern::FSWait(&aReq.iDone);
+		}
+	}
 
 // Handle arguments (kernel.HandleArgs): for a function, up to 4 leading input words that are handles of the caller
 // (thread or process). The caller's thread turns each into an opened kernel object (Kern::ObjectFromHandle and
@@ -645,19 +713,9 @@ static TInt ResolveHandles(DThread* aMe, TInt aSource, TInt aFunction, TUint8* a
 // KErrBadDescriptor instead of panicking the caller, so they are allowed in a critical section and nothing leaks.
 static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
 	{
-	if (gState == 2)
-		return KErrDied;
-	// Wait (in the caller's thread) until the Go program asked for its first call: before that its kernel.Require and
-	// kernel.HandleArgs may not be registered yet, and the call would skip them. Found on Nokia's kernel, where a
-	// client's first call came before the new Go thread had run [verified].
-	for (TInt waited = 0; !gReady; waited++)
-		{
-		if (gState == 2)
-			return KErrDied;
-		if (waited >= 1000)
-			return KErrNotReady;
-		NKern::Sleep(10000 / NKern::TickPeriod() + 1);   // about 10 ms
-		}
+	TInt result = WaitForConsumer(aSource);
+	if (result != KErrNone)
+		return result;
 	DThread* me = &Kern::CurrentThread();
 	TInt inLen = 0, outMax = 0;
 	if (a1)
@@ -679,9 +737,9 @@ static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
 	// The capabilities the Go program requires for this function (kernel.Require), checked here in the caller's
 	// thread: a caller without them gets KErrPermissionDenied (and a PlatSec diagnostic) and Go never sees the call.
 	TUint32 caps = (aFunction >= 0 && aFunction < KReqFunctions) ? gRequired[aSource][aFunction] : 0;
-	for (TInt c = 0; c < ECapability_Limit; c++)
-		if ((caps & (1u << c)) && !Kern::CurrentThreadHasCapability((TCapability)c))
-			return KErrPermissionDenied;
+	result = CheckCaps(caps);
+	if (result != KErrNone)
+		return result;
 	NKern::ThreadEnterCS();
 	TUint8* buf = (TUint8*)Kern::Alloc(inLen + outMax + 1);
 	if (!buf)
@@ -689,7 +747,6 @@ static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
 		NKern::ThreadLeaveCS();
 		return KErrNoMemory;
 		}
-	TInt result = KErrNone;
 	if (a1)
 		{
 		TPtr8 in(buf, inLen);
@@ -700,8 +757,7 @@ static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
 	if (result == KErrNone)
 		{
 		TGoReq req;
-		req.iNext = NULL;
-		req.iState = 0;
+		memclr(&req, sizeof req);
 		req.iFunction = aFunction;
 		req.iSource = aSource;
 		req.iCaps = caps;
@@ -709,26 +765,8 @@ static TInt CallGo(TInt aFunction, TAny* a1, TAny* a2, TInt aSource)
 		req.iInLen = inLen;
 		req.iOut = buf + inLen;
 		req.iOutMax = outMax;
-		req.iOutLen = 0;
-		req.iResult = KErrDied;
-		req.iDone.iCount = 0;
-		NKern::FSSetOwner(&req.iDone, NULL);   // NULL: the current thread
-		TBool queued = EFalse;
-		NKern::FMWait(&gLock);
-		if (gState != 2)
-			{
-			TGoReq** pp = &gReqs;
-			while (*pp)
-				pp = &(*pp)->iNext;
-			*pp = &req;
-			queued = ETrue;
-			}
-		NKern::FMSignal(&gLock);
-		if (queued)
-			{
-			Kern::SemaphoreSignal(*gGoSem);
-			NKern::FSWait(&req.iDone);
-			}
+		req.iClient = me;
+		QueueAndWait(req);
 		result = req.iResult;
 		if (a2 && result != KErrDied)
 			{
@@ -869,10 +907,11 @@ int gk_hal(int aGroup)
 	return Kern::AddHalEntry(aGroup, HalHandler, NULL);
 	}
 
-// The capabilities a caller needs for a function (kernel.Require): aSource 0 channel, 1 HAL; aMask bit per TCapability.
+// The capabilities a caller needs for a function (kernel.Require): aSource 0 channel call or DoControl, 1 HAL,
+// 2 DoRequest, 3 opening a channel of logical device aFunction (its index in kdevices); aMask bit per TCapability.
 int gk_require(int aSource, int aFunction, unsigned aMask)
 	{
-	if (aSource < 0 || aSource > 1 || aFunction < 0 || aFunction >= KReqFunctions)
+	if (aSource < 0 || aSource >= EReqTables || aFunction < 0 || aFunction >= KReqFunctions)
 		return KErrArgument;
 	NKern::FMWait(&gLock);
 	gRequired[aSource][aFunction] = aMask;
@@ -925,6 +964,241 @@ int gk_rom_restore(unsigned aAddr)
 	{
 	TMemArgs a = { aAddr, NULL, 0 };
 	return OnSys(RomRestoreOnSys, &a);
+	}
+
+} // extern "C"
+
+
+// ---- kernel objects by name (kernel.OpenObject, ObjectFullName, SetObjectName): only exported functions, which
+// take the container's mutex (DObjectCon::OpenByFullName) and the object's lock (DObject::SetName) themselves ----
+extern "C" {
+
+// Opens the object of container aType (TObjectType, EThread..ECondVar: the containers 9.4 has) whose full name
+// matches aName (case-insensitive; DObjectCon::OpenByFullName). *aObj gets an opened reference (kernel.Release).
+int gk_obj_open(int aType, const void* aName, int aLen, unsigned* aObj)
+	{
+	*aObj = 0;
+	if (aType < 0 || aType > ECondVar || aLen <= 0 || aLen > KMaxFullName)
+		return KErrArgument;
+	TPtrC8 name((const TUint8*)aName, aLen);
+	DObject* o = NULL;
+	TInt r = Kern::Containers()[aType]->OpenByFullName(o, name);
+	*aObj = (unsigned)o;
+	return r;
+	}
+
+// The object's full name (DObject::FullName), at most aMax bytes: the length.
+int gk_obj_name(unsigned aObj, void* aBuf, int aMax)
+	{
+	if (!aObj)
+		return KErrArgument;
+	TBuf8<KMaxFullName> n;
+	((DObject*)aObj)->FullName(n);
+	TInt len = n.Length() < aMax ? n.Length() : aMax;
+	memcpy(aBuf, n.Ptr(), len);
+	return len;
+	}
+
+// Renames the object (DObject::SetName; the name is checked with Kern::ValidateName). Names need not be unique to
+// the kernel: a lookup by name finds the first match, so free a name before another object takes it.
+int gk_obj_set_name(unsigned aObj, const void* aName, int aLen)
+	{
+	if (!aObj || aLen <= 0 || aLen > KMaxKernelName)
+		return KErrArgument;
+	TPtrC8 name((const TUint8*)aName, aLen);
+	return ((DObject*)aObj)->SetName(&name);
+	}
+
+} // extern "C"
+
+// ---- Publish and Subscribe from the kernel side (kernel.DeleteProperty): RPropertyRef, the kernel's own API ----
+extern "C" {
+
+// Deletes property aCategory/aKey without the owner check (RPropertyRef::Delete(NULL)): a process that defined a
+// property and died leaves it defined, and a new instance of that process then fails to define it again.
+int gk_prop_delete(unsigned aCategory, unsigned aKey)
+	{
+	RPropertyRef p;
+	TInt r = p.Open(TUid::Uid(aCategory), aKey);
+	if (r != KErrNone)
+		return r;
+	r = p.Delete(NULL);
+	p.Close();
+	return r;
+	}
+
+} // extern "C"
+// ---- logical channels (gosym.toml kchannel = "logical"; go/symbian/kernel ServeChannels) ----
+// A channel follows DLogicalChannel's message model, with the Go thread in the place of the driver's DFC thread:
+// DGoLogicalChannel::Request turns each DoControl, DoRequest and DoCancel into a message whose id is
+// TThreadMessage::iValue (>= 0 DoControl, < 0 DoRequest ~reqNo, KMaxTInt DoCancel, ECloseMsg) and whose arguments are
+// TThreadMessage::iArg (DoRequest: the TRequestStatus*, then a1 and a2 read from the client with kumemget32, as
+// DLogicalChannel::Request does). The client thread waits in a critical section until Go completes the message.
+// Go reads and writes the client's memory from its own thread with Kern::ThreadRawRead/Write and
+// Kern::ThreadDesRead/Write (the client's address space, user permissions only), and completes asynchronous
+// requests with the 9.4 Kern::RequestComplete(DThread*, TRequestStatus*&, TInt) (TClientRequest is Symbian^3 only).
+
+// An asynchronous request that Go took (gk_lreq_take): the client's DThread stays open until Go completes it.
+struct TGoClientReq
+	{
+	TGoClientReq* iNext;
+	TUint32 iChannel;
+	DThread* iClient;
+	TRequestStatus* iStatus;
+	};
+static TGoClientReq* gClientReqs;   // under gLock
+
+struct TCompleteArgs { DThread* iThread; TRequestStatus* iStatus; TInt iReason; };
+static TInt CompleteOnSys(TAny* aArgs)
+	{
+	TCompleteArgs* c = (TCompleteArgs*)aArgs;
+	Kern::RequestComplete(c->iThread, c->iStatus, c->iReason);   // nothing happens when the thread is dead
+	return KErrNone;
+	}
+
+// Completes and frees a taken request that is already out of gClientReqs. Go thread (or the Go program's end).
+static void CompleteClientReq(TGoClientReq* aReq, TInt aReason)
+	{
+	TCompleteArgs c = { aReq->iClient, aReq->iStatus, aReason };
+	OnSys(CompleteOnSys, &c);
+	aReq->iClient->Close(NULL);
+	Kern::Free(aReq);
+	}
+
+// The Go program ended: every taken request gets aReason.
+static void FailClientReqs(TInt aReason)
+	{
+	for (;;)
+		{
+		NKern::FMWait(&gLock);
+		TGoClientReq* r = gClientReqs;
+		if (r)
+			gClientReqs = r->iNext;
+		NKern::FMSignal(&gLock);
+		if (!r)
+			break;
+		CompleteClientReq(r, aReason);
+		}
+	}
+
+// Client memory, from the Go thread: aOp 0 raw read, 1 raw write, 2 descriptor length, 3 descriptor maximum length,
+// 4 descriptor read (from aOffset), 5 descriptor write (at aOffset; aMode 0 or KTruncateToMaxLength).
+struct TClientMem { DThread* iThread; TInt iOp; TUint32 iAddr; TUint8* iBuf; TInt iLen; TInt iOffset; TInt iMode; };
+static TInt ClientMemOnSys(TAny* aArgs)
+	{
+	TClientMem* m = (TClientMem*)aArgs;
+	switch (m->iOp)
+		{
+		case 0: return Kern::ThreadRawRead(m->iThread, (const TAny*)m->iAddr, m->iBuf, m->iLen);
+		case 1: return Kern::ThreadRawWrite(m->iThread, (TAny*)m->iAddr, m->iBuf, m->iLen, m->iThread);
+		case 2: return Kern::ThreadGetDesLength(m->iThread, (const TAny*)m->iAddr);
+		case 3: return Kern::ThreadGetDesMaxLength(m->iThread, (const TAny*)m->iAddr);
+		case 4:
+			{
+			TPtr8 d(m->iBuf, 0, m->iLen);
+			TInt r = Kern::ThreadDesRead(m->iThread, (const TAny*)m->iAddr, d, m->iOffset, KChunkShiftBy0);
+			return r < 0 ? r : d.Length();
+			}
+		case 5:
+			{
+			TPtrC8 s(m->iBuf, m->iLen);
+			return Kern::ThreadDesWrite(m->iThread, (TAny*)m->iAddr, s, m->iOffset, m->iMode, m->iThread);
+			}
+		}
+	return KErrArgument;
+	}
+
+extern "C" {
+
+// The channel, device and arguments of a taken logical-channel message (gk_next with ESrcLogical).
+void gk_lmsg_info(unsigned aReq, unsigned* aChannel, int* aDevice, unsigned* aArgs)
+	{
+	TGoReq* r = (TGoReq*)aReq;
+	*aChannel = r->iChannel;
+	*aDevice = r->iDevice;
+	aArgs[0] = r->iArg[0];
+	aArgs[1] = r->iArg[1];
+	aArgs[2] = r->iArg[2];
+	}
+
+// Takes the asynchronous request of a DoRequest message that Go has not completed yet: the client thread is opened
+// and stays open until gk_lreq_complete. Returns the request's handle, or 0 (not a DoRequest, or already taken).
+unsigned gk_lreq_take(unsigned aReq)
+	{
+	TGoReq* r = (TGoReq*)aReq;
+	if (r->iSource != ESrcLogical || r->iFunction >= 0 || r->iFunction < (TInt)DLogicalChannel::EMinRequestId || r->iTaken)
+		return 0;
+	TGoClientReq* c = (TGoClientReq*)Kern::Alloc(sizeof(TGoClientReq));
+	if (!c)
+		return 0;
+	// The client waits in the kernel for this message, so its count is not 0 (CheckedOpen's condition).
+	NKern::LockSystem();
+	r->iClient->CheckedOpen();
+	NKern::UnlockSystem();
+	c->iChannel = r->iChannel;
+	c->iClient = r->iClient;
+	c->iStatus = (TRequestStatus*)r->iArg[0];
+	r->iTaken = 1;
+	NKern::FMWait(&gLock);
+	c->iNext = gClientReqs;
+	gClientReqs = c;
+	NKern::FMSignal(&gLock);
+	return (unsigned)c;
+	}
+
+// Completes a taken request with aReason (the client's TRequestStatus gets it; its request semaphore is signalled).
+// KErrNotFound when the handle is not (or no longer) a taken request.
+int gk_lreq_complete(unsigned aHandle, int aReason)
+	{
+	NKern::FMWait(&gLock);
+	TGoClientReq** pp = &gClientReqs;
+	while (*pp && *pp != (TGoClientReq*)aHandle)
+		pp = &(*pp)->iNext;
+	TGoClientReq* c = *pp;
+	if (c)
+		*pp = c->iNext;
+	NKern::FMSignal(&gLock);
+	if (!c)
+		return KErrNotFound;
+	CompleteClientReq(c, aReason);
+	return KErrNone;
+	}
+
+// The client thread of a message Go has not completed (aKind 0: its client waits) or of a taken request (aKind 1).
+// A request's handle is only used while it is in the list: only the Go thread removes entries, and this is the Go
+// thread. NULL when there is none.
+static DThread* ClientThread(TInt aKind, TUint aHandle)
+	{
+	if (aKind == 0)
+		return aHandle ? ((TGoReq*)aHandle)->iClient : NULL;
+	DThread* t = NULL;
+	NKern::FMWait(&gLock);
+	TGoClientReq* c = gClientReqs;
+	while (c && c != (TGoClientReq*)aHandle)
+		c = c->iNext;
+	if (c)
+		t = c->iClient;
+	NKern::FMSignal(&gLock);
+	return t;
+	}
+
+// Client memory (TClientMem above). Returns a byte count or length (>= 0) or an error (KErrBadDescriptor, ...).
+int gk_client_mem(int aKind, unsigned aHandle, int aOp, unsigned aAddr, void* aBuf, int aLen, int aOffset, int aMode)
+	{
+	if (aOp < 0 || aOp > 5 || aLen < 0 || aOffset < 0 || (aMode != 0 && aMode != KTruncateToMaxLength))
+		return KErrArgument;
+	DThread* t = ClientThread(aKind, aHandle);
+	if (!t)
+		return KErrNotFound;
+	TClientMem m = { t, aOp, aAddr, (TUint8*)aBuf, aLen, aOffset, aMode };
+	return OnSys(ClientMemOnSys, &m);
+	}
+
+// The client thread's full name ("process[uid]0001::thread"), at most aMax bytes: the length.
+int gk_client_name(int aKind, unsigned aHandle, void* aBuf, int aMax)
+	{
+	DThread* t = ClientThread(aKind, aHandle);
+	return t ? gk_obj_name((unsigned)t, aBuf, aMax) : KErrNotFound;
 	}
 
 } // extern "C"
@@ -1594,7 +1868,9 @@ void gk_prof_status(unsigned* aTaken, unsigned* aDropped, unsigned* aTickUs)
 
 } // extern "C"
 
-// ---- the logical channel ----
+// ---- the channels ----
+// kchannel = "calls" (default): DGoKernChannel, the RGoKern contract (gokern.h). kchannel = "logical": DGoLogicalChannel,
+// DLogicalChannel's messages for the Go program (kernel.ServeChannels).
 class DGoKernChannel : public DLogicalChannelBase
 	{
 public:
@@ -1616,20 +1892,173 @@ TInt DGoKernChannel::Request(TInt aFunction, TAny* a1, TAny* a2)
 	return CallGo(aFunction, a1, a2, 0);
 	}
 
-// ---- the logical device ----
+#ifdef GOSYM_KLOGICAL
+// The message id of DoCreate. Not a Symbian value: DLogicalChannel creates channels without a message. It is below
+// DLogicalChannel::EMinRequestId, so no DoRequest has it, and it is not ECloseMsg.
+const TInt KGoCreateMsg = (TInt)0x80000001;
+const TInt KGoMaxInfo = 4096;                // the largest anInfo of DoCreate that Go gets
+#define KLogicalVersion TVersion(GOSYM_KVERSION_MAJOR, GOSYM_KVERSION_MINOR, GOSYM_KVERSION_BUILD)   // no global constructors
+static TUint32 gNextChannelId;
+static TBool gExtrasDone;                    // the factories after the first are installed
+
+class DGoLogicalChannel : public DLogicalChannelBase
+	{
+public:
+	DGoLogicalChannel(TInt aDevice) : iDevice(aDevice), iId(0), iCreated(EFalse) {}
+	virtual ~DGoLogicalChannel();
+	virtual TInt DoCreate(TInt aUnit, const TDesC8* anInfo, const TVersion& aVer);
+	virtual TInt Request(TInt aReqNo, TAny* a1, TAny* a2);
+private:
+	TInt Send(TInt aId, TUint32 aArg0, TUint32 aArg1, TUint32 aArg2, TUint32 aCaps, TUint8* aIn, TInt aInLen,
+		TInt* aTaken = NULL);
+	TInt iDevice;
+	TUint32 iId;
+	TBool iCreated;
+	};
+
+// Sends one message to the Go program and waits for its completion. Client thread.
+TInt DGoLogicalChannel::Send(TInt aId, TUint32 aArg0, TUint32 aArg1, TUint32 aArg2, TUint32 aCaps, TUint8* aIn,
+	TInt aInLen, TInt* aTaken)
+	{
+	TGoReq req;
+	memclr(&req, sizeof req);
+	req.iFunction = aId;
+	req.iSource = ESrcLogical;
+	req.iCaps = aCaps;
+	req.iIn = aIn;
+	req.iInLen = aInLen;
+	req.iChannel = iId;
+	req.iDevice = iDevice;
+	req.iArg[0] = aArg0;
+	req.iArg[1] = aArg1;
+	req.iArg[2] = aArg2;
+	req.iClient = &Kern::CurrentThread();
+	NKern::ThreadEnterCS();
+	QueueAndWait(req);
+	NKern::ThreadLeaveCS();
+	if (aTaken)
+		*aTaken = req.iTaken;
+	return req.iResult;
+	}
+
+// In the client thread, in a critical section (ExecHandler::ChannelCreate). The version is checked here, as in
+// most drivers' DoCreate; Go gets unit, info and version in the create message and decides.
+TInt DGoLogicalChannel::DoCreate(TInt aUnit, const TDesC8* anInfo, const TVersion& aVer)
+	{
+	if (!Kern::QueryVersionSupported(KLogicalVersion, aVer))
+		return KErrNotSupported;
+	TInt r = WaitForConsumer(ESrcLogical);
+	if (r != KErrNone)
+		return r;
+	TUint32 openCaps = iDevice < KReqFunctions ? gRequired[EReqOpen][iDevice] : 0;   // per device (kernel.RequireOpenDevice)
+	r = CheckCaps(openCaps);
+	if (r != KErrNone)
+		return r;
+	DThread* me = &Kern::CurrentThread();
+	TUint8* info = NULL;
+	TInt infoLen = 0;
+	if (anInfo)
+		{
+		infoLen = Kern::ThreadGetDesLength(me, anInfo);
+		if (infoLen < 0)
+			return infoLen;
+		if (infoLen > KGoMaxInfo)
+			return KErrTooBig;
+		info = (TUint8*)Kern::Alloc(infoLen + 1);
+		if (!info)
+			return KErrNoMemory;
+		TPtr8 d(info, infoLen);
+		r = Kern::ThreadDesRead(me, anInfo, d, 0, KChunkShiftBy0);
+		if (r != KErrNone)
+			{
+			Kern::Free(info);
+			return r;
+			}
+		}
+	NKern::FMWait(&gLock);
+	iId = ++gNextChannelId;
+	NKern::FMSignal(&gLock);
+	TUint32 ver = ((TUint32)aVer.iMajor << 24) | ((TUint32)aVer.iMinor << 16) | (TUint16)aVer.iBuild;
+	r = Send(KGoCreateMsg, aUnit, ver, 0, openCaps, info, infoLen);
+	Kern::Free(info);
+	iCreated = (r == KErrNone);
+	return r;
+	}
+
+// DLogicalChannel::Request's contract, in the client thread (not in a critical section).
+TInt DGoLogicalChannel::Request(TInt aReqNo, TAny* a1, TAny* a2)
+	{
+	if (aReqNo < (TInt)DLogicalChannel::EMinRequestId)
+		Kern::PanicCurrentThread(_L8("KERN-EXEC"), 10);   // ERequestNoInvalid, as DLogicalChannel::Request
+	if (!iCreated)
+		return KErrNotReady;
+	if (aReqNo == KMaxTInt)                         // DoCancel(mask)
+		return Send(KMaxTInt, (TUint32)a1, 0, 0, 0, NULL, 0);
+	if (aReqNo >= 0)                                // DoControl(fn, a1, a2)
+		{
+		TUint32 caps = aReqNo < KReqFunctions ? gRequired[EReqControl][aReqNo] : 0;
+		TInt r = CheckCaps(caps);
+		return r != KErrNone ? r : Send(aReqNo, (TUint32)a1, (TUint32)a2, 0, caps, NULL, 0);
+		}
+	// DoRequest(~aReqNo, status, a1, a2): a1 is the TRequestStatus*, a2 points at the client's two arguments.
+	TAny* args[2];
+	kumemget32(args, a2, sizeof args);              // a bad pointer panics the client, as in DLogicalChannel
+	TRequestStatus* status = (TRequestStatus*)a1;
+	TInt reqNo = ~aReqNo;
+	TUint32 caps = reqNo < KReqFunctions ? gRequired[EReqRequest][reqNo] : 0;
+	TInt r = CheckCaps(caps);
+	TInt taken = 0;
+	if (r == KErrNone)
+		r = Send(aReqNo, (TUint32)status, (TUint32)args[0], (TUint32)args[1], caps, NULL, 0, &taken);
+	// Go did not take the request (it failed it, or the Go program has ended): complete it here, as a driver's
+	// HandleMsg does with Kern::RequestComplete when its DoRequest fails.
+	if (!taken)
+		{
+		NKern::ThreadEnterCS();
+		Kern::RequestComplete(&Kern::CurrentThread(), status, r == KErrNone ? KErrNotSupported : r);
+		NKern::ThreadLeaveCS();
+		}
+	return KErrNone;
+	}
+
+// In the closing thread, in a critical section (DObject::Close). The Go program gets ECloseMsg and cancels what the
+// channel has outstanding, as a DLogicalChannel driver does when its DFC thread gets ECloseMsg.
+DGoLogicalChannel::~DGoLogicalChannel()
+	{
+	if (iCreated)
+		Send(DLogicalChannel::ECloseMsg, 0, 0, 0, 0, NULL, 0);
+	}
+#endif
+
+// ---- the logical device(s) ----
+// kchannel = "logical": one factory per name in kdevices; the first is the one the loader installs, the others are
+// installed by it (Kern::InstallLogicalDevice). Version, units and info from gosym.toml (kversion, kunits, kinfo).
+#ifdef GOSYM_KLOGICAL
+static const char* const KDeviceNames[] = { GOSYM_KDEVICES };
+const TInt KDeviceCount = sizeof(KDeviceNames) / sizeof(KDeviceNames[0]);
+#endif
+
 class DGoKernFactory : public DLogicalDevice
 	{
 public:
-	DGoKernFactory();
+	DGoKernFactory(TInt aIndex);
 	virtual TInt Install();
 	virtual void GetCaps(TDes8& aDes) const;
 	virtual TInt Create(DLogicalChannelBase*& aChannel);
+private:
+	TInt iIndex;
 	};
 
-DGoKernFactory::DGoKernFactory()
+DGoKernFactory::DGoKernFactory(TInt aIndex) : iIndex(aIndex)
 	{
+#ifdef GOSYM_KLOGICAL
+	iVersion = KLogicalVersion;
+	iParseMask = (GOSYM_KUNITS ? KDeviceAllowUnit : 0) | (GOSYM_KINFO ? KDeviceAllowInfo : 0);
+	iUnitsMask = GOSYM_KUNITS;
+#else
 	iVersion = TVersion(KGoKernMajor, KGoKernMinor, KGoKernBuild);
 	iParseMask = 0;
+#endif
 	}
 
 TInt DGoKernFactory::Install()
@@ -1640,7 +2069,12 @@ TInt DGoKernFactory::Install()
 		if (r != KErrNone)
 			return r;
 		}
+#ifdef GOSYM_KLOGICAL
+	TPtrC8 name((const TUint8*)KDeviceNames[iIndex], strlen(KDeviceNames[iIndex]));
+	TInt r = SetName(&name);
+#else
 	TInt r = SetName(&KDrvName);
+#endif
 	if (r == KErrNone)
 		{
 		// Never destroyed: User::FreeLogicalDevice must not unload code that the Go thread runs. CheckedOpen, not
@@ -1649,6 +2083,21 @@ TInt DGoKernFactory::Install()
 		CheckedOpen();
 		NKern::UnlockSystem();
 		}
+#ifdef GOSYM_KLOGICAL
+	// The first factory installs the others, once (a second load of the driver fails at the first name anyway).
+
+	if (r == KErrNone && iIndex == 0 && !gExtrasDone)
+		{
+		gExtrasDone = ETrue;
+		for (TInt i = 1; i < KDeviceCount; i++)
+			{
+			DGoKernFactory* f = new DGoKernFactory(i);
+			TInt e = f ? Kern::InstallLogicalDevice(f) : KErrNoMemory;
+			if (e != KErrNone)
+				Logf("logical device %d not installed: %d", i, e);   // f stays (opened in its Install)
+			}
+		}
+#endif
 	return r;
 	}
 
@@ -1656,7 +2105,11 @@ void DGoKernFactory::GetCaps(TDes8&) const {}
 
 TInt DGoKernFactory::Create(DLogicalChannelBase*& aChannel)
 	{
+#ifdef GOSYM_KLOGICAL
+	aChannel = new DGoLogicalChannel(iIndex);
+#else
 	aChannel = new DGoKernChannel;
+#endif
 	return aChannel ? KErrNone : KErrNoMemory;
 	}
 
@@ -1674,11 +2127,11 @@ DECLARE_STANDARD_EXTENSION()
 
 DECLARE_EXTENSION_LDD()
 	{
-	return new DGoKernFactory;
+	return new DGoKernFactory(0);
 	}
 #else
 DECLARE_STANDARD_LDD()
 	{
-	return new DGoKernFactory;
+	return new DGoKernFactory(0);
 	}
 #endif

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <utime.h>     /* utime: os.Chtimes (utimensat) */
 #include "gosym-config.h"
 #include "gosym-host.h"
 
@@ -56,12 +57,15 @@ extern int close(int fd);
 extern off_t lseek(int fd, off_t off, int whence);
 extern int unlink(const char *path);
 extern int rmdir(const char *path);
+extern int fsync(int fd);
+extern int ftruncate(int fd, off_t len);
 enum { L_EIO = 5, L_EBADF = 9, L_ENOTTY = 25, L_ESPIPE = 29, L_ENAMETOOLONG = 36, L_ENOSYS = 38, L_ENOTEMPTY = 39 };
 enum {
   SYS_exit = 1, SYS_read = 3, SYS_write = 4, SYS_close = 6, SYS_getpid = 20, SYS_ioctl = 54, SYS__llseek = 140,
   SYS_sched_yield = 158, SYS_nanosleep = 162, SYS_fstat64 = 197, SYS_fcntl64 = 221, SYS_gettid = 224,
   SYS_exit_group = 248, SYS_clock_gettime = 263, SYS_openat = 322, SYS_mkdirat = 323, SYS_fstatat64 = 327,
-  SYS_unlinkat = 328, SYS_renameat = 329, SYS_getrandom = 384, SYS_clock_gettime64 = 403, SYS_getdents64 = 217
+  SYS_unlinkat = 328, SYS_renameat = 329, SYS_getrandom = 384, SYS_clock_gettime64 = 403, SYS_getdents64 = 217,
+  SYS_fsync = 118, SYS_pread64 = 180, SYS_pwrite64 = 181, SYS_ftruncate64 = 194, SYS_utimensat = 348, SYS_truncate64 = 193
 };
 #define URANDOM_FD 0x7ffffff0   /* pseudo descriptor: reads come from gs_random (TRandom) */
 
@@ -239,6 +243,36 @@ long gosym_linux_syscall(long nr, long a0, long a1, long a2, long a3, long a4, l
       int i = dir_index(a0);
       if (i < 0) return -20;                                       /* ENOTDIR */
       return dir_getdents(i, (unsigned char *)a1, (unsigned long)a2);
+    }
+    case SYS_pread64: case SYS_pwrite64: {                         /* (fd, buf, n, 0, off_lo, off_hi): File.ReadAt/WriteAt */
+      off_t cur, off = (off_t)(((uint64_t)(uint32_t)a5 << 32) | (uint32_t)a4); int r;
+      if (is_stdio(a0) || a0 == URANDOM_FD || dir_index(a0) >= 0) return -L_ESPIPE;
+      /* Open C has no pread: seek, transfer, put the position back (the Go file is not shared between threads) */
+      if ((cur = lseek((int)a0, 0, 1)) < 0 || lseek((int)a0, off, 0) < 0) return lerr();
+      r = nr == SYS_pread64 ? read((int)a0, (void *)a1, (size_t)a2) : __real_write((int)a0, (const void *)a1, (size_t)a2);
+      { long e = r < 0 ? lerr() : 0; lseek((int)a0, cur, 0); return r < 0 ? e : r; }
+    }
+    case SYS_truncate64: {                                         /* (path, 0, len_lo, len_hi): os.Truncate, File.Truncate */
+      int fd = open((const char *)a0, O_WRONLY), r;
+      if (fd < 0) return lerr();
+      r = ftruncate(fd, (off_t)(((uint64_t)(uint32_t)a3 << 32) | (uint32_t)a2));
+      { long e = r < 0 ? lerr() : 0; close(fd); return e; }
+    }
+    case SYS_ftruncate64:                                          /* (fd, 0, len_lo, len_hi) */
+      return ftruncate((int)a0, (off_t)(((uint64_t)(uint32_t)a3 << 32) | (uint32_t)a2)) < 0 ? lerr() : 0;
+    case SYS_fsync:                                                /* File.Sync */
+      if (is_stdio(a0) || a0 == URANDOM_FD || dir_index(a0) >= 0) return 0;
+      return fsync((int)a0) < 0 ? lerr() : 0;
+    case SYS_utimensat: {                                          /* (dirfd, path, ts[2], flags): os.Chtimes */
+      /* Open C's utime sets the modification time (Symbian keeps one time per entry); the access time is
+       * ignored. UTIME_OMIT ((1<<30)-2) for the modification time leaves it; UTIME_NOW ((1<<30)-1) or a null
+       * ts sets it to now. */
+      const struct ts32 *ts = (const struct ts32 *)a2; struct utimbuf u;
+      if (!a1) return -L_EBADF;
+      if (ts && ts[1].nsec == (1 << 30) - 2) return 0;
+      if (!ts || ts[1].nsec == (1 << 30) - 1) return utime((const char *)a1, 0) < 0 ? lerr() : 0;
+      u.actime = ts[0].sec; u.modtime = ts[1].sec;
+      return utime((const char *)a1, &u) < 0 ? lerr() : 0;
     }
     case SYS_fcntl64: return 0;                                    /* F_GETFL/F_SETFD...: nothing to do */
     case SYS_ioctl: return -L_ENOTTY;

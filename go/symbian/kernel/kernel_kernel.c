@@ -6,7 +6,7 @@ __attribute__((weak)) unsigned int gk_ticks(void) { return 0; }
 __attribute__((weak)) int gk_tick_us(void) { return 1000; }
 __attribute__((weak)) int gk_free_ram(void) { return 0; }
 __attribute__((weak)) unsigned int gk_wakeups(void) { return 0; }
-__attribute__((weak)) unsigned int gk_next(int *fn, int *inlen, int *outmax, int *source, unsigned int *caps) { (void)fn; (void)inlen; (void)outmax; (void)source; (void)caps; return 0; }
+__attribute__((weak)) unsigned int gk_next(unsigned int sources, int *fn, int *inlen, int *outmax, int *source, unsigned int *caps) { (void)sources; (void)fn; (void)inlen; (void)outmax; (void)source; (void)caps; return 0; }
 __attribute__((weak)) int gk_hal(int group) { (void)group; return -5; }
 __attribute__((weak)) int gk_require(int source, int fn, unsigned int mask) { (void)source; (void)fn; (void)mask; return -5; }
 __attribute__((weak)) int gk_safe_read(unsigned int addr, void *dst, int n) { (void)addr; (void)dst; (void)n; return -6; }
@@ -43,3 +43,12 @@ W int gk_prof_start(int period, int samples) { (void)period; (void)samples; retu
 W int gk_prof_read(unsigned int *dst, int max) { (void)dst; (void)max; return 0; }
 W void gk_prof_stop(void) {}
 W void gk_prof_status(unsigned int *taken, unsigned int *dropped, unsigned int *tick) { *taken = 0; *dropped = 0; *tick = 0; }
+W void gk_lmsg_info(unsigned int req, unsigned int *channel, int *device, unsigned int *args) { (void)req; *channel = 0; *device = 0; args[0] = args[1] = args[2] = 0; }
+W unsigned int gk_lreq_take(unsigned int req) { (void)req; return 0; }
+W int gk_lreq_complete(unsigned int h, int reason) { (void)h; (void)reason; return -1; }
+W int gk_client_mem(int kind, unsigned int h, int op, unsigned int addr, void *buf, int len, int offset, int mode) { (void)kind; (void)h; (void)op; (void)addr; (void)buf; (void)len; (void)offset; (void)mode; return -5; }
+W int gk_client_name(int kind, unsigned int h, void *buf, int max) { (void)kind; (void)h; (void)buf; (void)max; return -1; }
+W int gk_obj_open(int type, const void *name, int len, unsigned int *obj) { (void)type; (void)name; (void)len; *obj = 0; return -5; }
+W int gk_obj_name(unsigned int obj, void *buf, int max) { (void)obj; (void)buf; (void)max; return 0; }
+W int gk_obj_set_name(unsigned int obj, const void *name, int len) { (void)obj; (void)name; (void)len; return -5; }
+W int gk_prop_delete(unsigned int category, unsigned int key) { (void)category; (void)key; return -5; }

@@ -23,6 +23,8 @@
 #   gosym clean [DIR]
 #   gosym doctor                                                      check the toolchain
 #   gosym tinygoroot [--nethttp tinygo|go]                            print gosym's patched TinyGo root (made if needed)
+#   gosym bridge goblk [--out DIR]                                    build a file server bridge (goblk.fxt: README
+#                                                                     "Block devices") -> DIR (default build/bridge)
 #   (gosym.toml kind = "ldd": build makes DIR/build/NAME.ldd, a kernel driver; install copies it to C:\sys\bin)
 #
 # Environment (README.md, "Requirements"):
@@ -31,6 +33,7 @@
 #   OPENC_EPOCROOT   the S60 SDK tree with Open C 1.7 (epoc32/include/stdapis) that symdev builds against
 #   QEMBIAN          a qembian checkout (run, install, metrics, debug)
 #   GOSYM_OPT        TinyGo -opt level of a native build (default 2; comparisons)
+#   GOSYM_FS_EPOCROOT the S60 5th Edition SDK tree (Symbian 9.4 headers: f32fsys.h) for `gosym bridge` (optional)
 #   QEMBIAN_DEVICE   its device profile (default nokia-5800-rm356@60.0.003); GOSYM_SEED: a run to seed new
 #                    sessions from (sydb start --seed), optional
 # Details: README.md.
@@ -65,7 +68,7 @@ toolchain() {   # symdev and GCCE: SYMDEV_ENV (sourced) or the environment. Sets
 
 # ---- arguments ----
 CMD=${1:-help}; shift || true
-DIR=.; ARM=0; PHONE=0; CAPS_OPT=""; NETHTTP_OPT=tinygo; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; BREAKS=(); EXTRA=()
+DIR=.; ARM=0; PHONE=0; CAPS_OPT=""; NETHTTP_OPT=tinygo; COMPILER_OPT=""; SESSION=sydb-gosym; WAIT=120; SHOT=""; STOP=0; NAME_OPT=""; UID_OPT=""; EVERY=""; DEBUG_OPT=""; OUT_OPT=""; BREAKS=(); EXTRA=()
 if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then DIR=$1; shift; fi
 while [ $# -gt 0 ]; do
   case $1 in
@@ -83,6 +86,7 @@ while [ $# -gt 0 ]; do
     --break) BREAKS+=("$2"); shift 2;;
     --name) NAME_OPT=$2; shift 2;;
     --uid3) UID_OPT=$2; shift 2;;
+    --out) OUT_OPT=$2; shift 2;;
     --) shift; EXTRA=("$@"); break;;
     *) die "unknown option $1 (see the header of $0)";;
   esac
@@ -154,6 +158,29 @@ load() {
       [ "$UI" = false ] || die "kind = \"ldd\" has no UI"
       [ -z "$XSRC$XLIBS" ] || die "kind = \"ldd\": sources and libraries are not supported yet"
       KHEAP_KB=$(cfg kheap_kb 2048); KGSTACK_KB=$(cfg kgstack_kb 16); KPRIORITY=$(cfg kpriority 12)
+      # The channel model (README "Logical channels"): calls (default) = the RGoKern contract of gokern.h;
+      # logical = DLogicalChannel's messages (kernel.ServeChannels) with the DLogicalDevice settings below.
+      KCHANNEL=$(cfg kchannel calls)
+      KDEVICES_RAW=$(cfg kdevices ""); KVERSION_RAW=$(cfg kversion ""); KUNITS=$(cfg kunits ""); KINFO=$(cfg kinfo "")
+      case $KCHANNEL in
+        calls)
+          [ -z "$KDEVICES_RAW$KVERSION_RAW$KUNITS$KINFO" ] || die "kdevices, kversion, kunits and kinfo need kchannel = \"logical\"";;
+        logical)
+          # kdevices: the logical device names (DObject names that clients pass to RBusLogicalChannel::DoCreate).
+          KDEVICES=$(echo "${KDEVICES_RAW:-[\"$NAME\"]}" | tr -d '[]",' | xargs)
+          [ -n "$KDEVICES" ] || die "kdevices must name at least one logical device"
+          for d in $KDEVICES; do
+            [[ $d =~ ^[A-Za-z0-9_.-]{1,64}$ ]] || die "kdevices: '$d' is not a valid device name (letters, digits, _ . -)"
+          done
+          KVERSION=${KVERSION_RAW:-1.0.0}   # the device's iVersion; clients' versions are checked against it
+          [[ $KVERSION =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] && (( BASH_REMATCH[1] <= 127 && BASH_REMATCH[2] <= 127 && BASH_REMATCH[3] <= 32767 )) \
+            || die "kversion must be MAJOR.MINOR.BUILD (0..127, 0..127, 0..32767)"
+          KUNITS=${KUNITS:-0}               # iUnitsMask; not 0: units allowed (KDeviceAllowUnit)
+          [[ $KUNITS =~ ^(0[xX][0-9a-fA-F]{1,8}|[0-9]+)$ ]] && (( KUNITS <= 0xffffffff )) || die "kunits must be a 32-bit mask"
+          KINFO=${KINFO:-false}             # true: clients may pass an info descriptor (KDeviceAllowInfo)
+          case $KINFO in true|false) ;; *) die "kinfo must be true or false";; esac;;
+        *) die "kchannel must be calls or logical (got '$KCHANNEL')";;
+      esac
       HTTP_MODE=go   # no system HTTP in the kernel
       FPU=soft       # kernel threads have no VFP context: kernel code must not touch the VFP
       [[ $KHEAP_KB =~ ^[0-9]+$ && $KGSTACK_KB =~ ^[0-9]+$ && $KPRIORITY =~ ^[0-9]+$ && $KPRIORITY -ge 1 && $KPRIORITY -le 31 ]] || die "kheap_kb, kgstack_kb must be numbers, kpriority 1..31";;
@@ -415,6 +442,7 @@ go_to_native() {
   put "$G/runtime/cbsglue.cpp" "$S/src/cbsglue.cpp"
   put "$G/runtime/hwrmglue.cpp" "$S/src/hwrmglue.cpp"; put "$G/runtime/soundglue.cpp" "$S/src/soundglue.cpp"
   put "$G/runtime/undglue.cpp" "$S/src/undglue.cpp"; put "$G/runtime/connmonglue.cpp" "$S/src/connmonglue.cpp"
+  put "$G/runtime/fsglue.cpp" "$S/src/fsglue.cpp"
   put "$G/runtime/httpglue.cpp" "$S/src/httpglue.cpp"; put "$G/runtime/telglue.cpp" "$S/src/telglue.cpp"
   put "$G/runtime/kdriverglue.cpp" "$S/src/kdriverglue.cpp"; put "$G/runtime/kernel/gokern.h" "$S/inc/gokern.h"   # gosym/symbian/kdriver
   put "$G/runtime/noteglue.cpp" "$S/src/noteglue.cpp"; put "$G/runtime/wsglue.cpp" "$S/src/wsglue.cpp"
@@ -589,11 +617,11 @@ privileged() {
 symdev_project() {
   local t=$B/rt sources="e32glue.cpp wasi.c app.c wasm-rt-impl.c wasm-rt-mem-impl.c"
   local libs="euser.lib libc.lib libm.lib libpthread.lib charconv.lib random.lib hal.lib"
-  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp undglue.cpp connmonglue.cpp telglue.cpp noteglue.cpp wsglue.cpp kdriverglue.cpp"; libs="$libs ws32.lib fbscli.lib apgrfx.lib apparc.lib esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib connmon.lib etel3rdparty.lib aknnotify.lib"; fi
-  if [ "$BACKEND" = native ] && [ "${SYSHTTP:-false}" = true ]; then sources="$sources httpglue.cpp"; libs="$libs http.lib inetprotutil.lib bafl.lib"; fi
+  if [ "$BACKEND" = native ]; then sources="e32glue.cpp native.c net.cpp symrt.cpp uiglue.cpp cbsglue.cpp hwrmglue.cpp soundglue.cpp undglue.cpp connmonglue.cpp telglue.cpp noteglue.cpp wsglue.cpp kdriverglue.cpp fsglue.cpp"; libs="$libs efsrv.lib ws32.lib fbscli.lib apgrfx.lib apparc.lib esock.lib insock.lib commdb.lib securesocket.lib etel.lib hwrmvibraclient.lib hwrmlightclient.lib mediaclientaudio.lib connmon.lib etel3rdparty.lib aknnotify.lib bafl.lib"; fi
+  if [ "$BACKEND" = native ] && [ "${SYSHTTP:-false}" = true ]; then sources="$sources httpglue.cpp"; libs="$libs http.lib inetprotutil.lib"; fi
   local res=""
   if [ "$UI" = true ]; then
-    libs="$libs cone.lib eikcore.lib eikcoctl.lib eikctl.lib eikdlg.lib avkon.lib bafl.lib gdi.lib egul.lib aknskins.lib etext.lib"   # ws32, apparc: every native build (wsglue.cpp)
+    libs="$libs cone.lib eikcore.lib eikcoctl.lib eikctl.lib eikdlg.lib avkon.lib gdi.lib egul.lib aknskins.lib etext.lib"   # ws32, apparc: every native build (wsglue.cpp)
     ui_resources
     res="SOURCEPATH ..\\data
 START RESOURCE $NAME.rss
@@ -657,6 +685,19 @@ kernel_sources() {
 #define GOSYM_KPRIORITY $KPRIORITY
 $([ "$KIND" = kext ] && echo "#define GOSYM_KEXT 1")
 EOF
+  if [ "$KCHANNEL" = logical ]; then
+    local d list="" v=(${KVERSION//./ })
+    for d in $KDEVICES; do list="$list${list:+, }\"$d\""; done
+    cat >> "$n/gosym-config.h.new" <<EOF2
+#define GOSYM_KLOGICAL 1
+#define GOSYM_KDEVICES $list
+#define GOSYM_KVERSION_MAJOR ${v[0]}
+#define GOSYM_KVERSION_MINOR ${v[1]}
+#define GOSYM_KVERSION_BUILD ${v[2]}
+#define GOSYM_KUNITS ${KUNITS}u
+#define GOSYM_KINFO $([ "$KINFO" = true ] && echo 1 || echo 0)
+EOF2
+  fi
   put "$n/gosym-config.h.new" "$n/gosym-config.h"; rm -f "$n/gosym-config.h.new"
 }
 kernel_build() {
@@ -1008,15 +1049,73 @@ doctor() {
   for p in "${OPENC_EPOCROOT:-OPENC_EPOCROOT-unset}/epoc32/include/stdapis/stdio.h" "${QEMBIAN:-QEMBIAN-unset}/tools/sydb/sydb.py"; do
     if [ -e "$p" ]; then echo "ok      $p"; else echo "MISSING $p"; ok=0; fi
   done
+  if [ -n "${GOSYM_FS_EPOCROOT:-}" ]; then
+    if [ -e "$GOSYM_FS_EPOCROOT/epoc32/include/f32fsys.h" ]; then echo "ok      $GOSYM_FS_EPOCROOT (gosym bridge)"
+    else echo "MISSING $GOSYM_FS_EPOCROOT/epoc32/include/f32fsys.h (GOSYM_FS_EPOCROOT)"; ok=0; fi
+  else echo "note    GOSYM_FS_EPOCROOT unset: gosym bridge (file server bridges) not available"; fi
   for p in go tinygo wabt gcc; do
     if [ -n "$(nixpath $p)" ]; then echo "ok      nixpkgs#$p ($(basename "$(nixpath $p)"))"; else echo "MISSING nixpkgs#$p"; ok=0; fi
   done
   [ $ok = 1 ] && echo "gosym: ready" || die "fix the missing items (see README.md)"
 }
 
+# ---- file server bridges (runtime/fs): the C++ part of a file server plugin, built once for every Go program ----
+bridge() {
+  local which=$DIR out=${OUT_OPT:-$G/build/bridge}
+  case $which in goblk) ;; *) die "usage: gosym bridge goblk [--out DIR]";; esac
+  [ -n "${GOSYM_FS_EPOCROOT:-}" ] && [ -f "$GOSYM_FS_EPOCROOT/epoc32/include/f32fsys.h" ] \
+    || die "set GOSYM_FS_EPOCROOT to the S60 5th Edition SDK tree (Symbian 9.4 f32fsys.h; README \"Block devices\")"
+  toolchain
+  local s=$G/build/bridge-src/$which t=$(now)
+  mkdir -p "$s/group" "$s/src" "$s/inc" "$out"
+  put "$G/runtime/fs/$which.cpp" "$s/src/$which.cpp"
+  put "$G/runtime/fs/${which}proto.h" "$s/inc/${which}proto.h"
+  mkdir -p "$s/eabi"; put "$G/runtime/fs/${which}u.def" "$s/eabi/${which}u.def"   # frozen: CreateFileSystem stays export 1
+  # exactly efile.exe's capabilities: with fewer the file server cannot load it, with more the loader refuses the
+  # link to efile.exe (KErrPermissionDenied). UID2 0x100039df: a file server plugin.
+  cat > "$s/symdev.toml.new" <<EOF
+[package]
+name = "$which"
+version = "1.0.0"
+
+[target]
+device = "nokia-e52"
+
+[language]
+name = "cpp"
+
+[symbian]
+uid3 = "0xe5800af7"
+capabilities = ["TCB", "CommDD", "PowerMgmt", "ProtServ", "DiskAdmin", "AllFiles"]
+allow_privileged = true
+vendor = "gosym"
+
+[signing]
+mode = "self-signed"
+EOF
+  put "$s/symdev.toml.new" "$s/symdev.toml"
+  printf 'PRJ_MMPFILES\n%s.mmp\n' "$which" > "$s/group/bld.inf.new"; put "$s/group/bld.inf.new" "$s/group/bld.inf"
+  cat > "$s/group/$which.mmp.new" <<EOF
+// Generated by gosym bridge: $which.fxt, a file server extension (runtime/fs/$which.cpp).
+TARGET $which.dll
+TARGETTYPE DLL
+UID 0x100039df 0xe5800af7
+CAPABILITY TCB CommDD PowerMgmt ProtServ DiskAdmin AllFiles
+USERINCLUDE ..\\inc
+SOURCEPATH ..\\src
+SOURCE $which.cpp
+LIBRARY euser.lib efile.lib efsrv.lib
+EOF
+  put "$s/group/$which.mmp.new" "$s/group/$which.mmp"
+  (cd "$s" && SYMDEV_EPOCROOT=${GOSYM_FS_EPOCROOT%/}/ env -u LD_LIBRARY_PATH symdev build --offline >/dev/null) \
+    || die "$which did not build (cd $s && symdev build)"
+  cp "$s/build/$which.dll" "$out/$which.fxt"
+  say "built $out/$which.fxt ($(( $(stat -c %s "$out/$which.fxt") / 1024 )) KB) in $(( $(now) - t )) s"
+}
+
 case $CMD in
   new) new;; build) build;; package) package;; host) host;; run) run;; install) install;; metrics) metrics;; debug) debug;; dbg) dbg;;
-  clean) clean;; doctor) doctor;; compile) compile;; tinygoroot) tinygoroot;; test) test;;
+  clean) clean;; doctor) doctor;; compile) compile;; tinygoroot) tinygoroot;; test) test;; bridge) bridge;;
   help|-h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//';;
   *) die "unknown command $CMD (gosym help)";;
 esac

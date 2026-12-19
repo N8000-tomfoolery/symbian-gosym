@@ -60,7 +60,7 @@ is much faster and smaller and has files, networking and TLS; the wasm backend h
 
 Put this directory on your `PATH` to type `gosym ...`. The script finds its files from its own location (a symlink
 to it works). Examples: `examples/gowasm` (runtime test), `examples/gonet` (networking), `examples/gotls` (TLS),
-`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`). `examples/gobootlog` (a Go kernel extension that records the boot). Tools: `tools/godbg` (gdb on the phone, section "godbg"), `tools/gocrash` (crash reports, section "gocrash"), `tools/gotrace` (BTrace analysed in the kernel, section "gotrace"), `tools/goprof` (a sampling profiler, section "goprof").
+`examples/golib` (the Symbian packages), `examples/gohttp2` (HTTP/2), `examples/gohttp3` (HTTP/3), `examples/gogrpc` (gRPC). `examples/goui` (an app with the S60 UI). `examples/gocbs` (cell broadcast messages), `examples/gohw` (vibration, lights, sound), `examples/goalert` (an alert app: cell broadcast warning, foreground, sound, vibration, light), `examples/gosyslog` (system events: thread exits, Connection Monitor, P&S system keys, `C:\Logs`). `examples/gokern` (a kernel driver in Go, with its client in `examples/gokern/client`). `examples/golchan` (a driver with Symbian's logical channel model: `RBusLogicalChannel` clients, DoRequest, DoCancel; section "Logical channels"). `examples/gobootlog` (a Go kernel extension that records the boot). Tools: `tools/godbg` (gdb on the phone, section "godbg"), `tools/gocrash` (crash reports, section "gocrash"), `tools/gotrace` (BTrace analysed in the kernel, section "gotrace"), `tools/goprof` (a sampling profiler, section "goprof").
 Tools: `tools/gotop` (the running gosym programs on the phone, with their metrics).
 
 ## Commands
@@ -110,6 +110,7 @@ libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
 ui = false                # native: true = an S60 app with a window (gosym/symbian/ui) instead of the console
 kind = "exe"              # exe; ldd: a kernel driver; kext: a kernel extension (section "Kernel drivers"; kheap_kb, kgstack_kb, kpriority)
+                          # ldd/kext: kchannel = "logical" with kdevices, kversion, kunits, kinfo (section "Logical channels")
 version = "1.0.0"
 ```
 
@@ -143,7 +144,7 @@ d607dec"`). gosym sets them at link time (native backend, programs that import `
 | `time.Sleep`, timers | Real waits (`User::AfterHighRes`) |
 | `crypto/rand` | `TRandom::RandomL` (random.dll in ROM) |
 | Goroutines, channels, maps, GC | Yes (the Go or TinyGo runtime, compiled to ARM) |
-| Files (`os.Open`, `ReadFile`, `WriteFile`, `Stat`, `Remove`, `Mkdir`) | native: yes, through Open C (paths like `E:/dir/file`). wasm: not yet (`function not implemented`) |
+| Files (`os.Open`, `ReadFile`, `WriteFile`, `Stat`, `Remove`, `Mkdir`, `MkdirAll`, `RemoveAll`, `File.ReadAt`/`WriteAt`, `Truncate`, `Sync`, `Chtimes`) | native: yes, through Open C; paths with `\` (`C:\Data\x`) or `/` (`E:/dir/file`): `os` treats both as separators (TinyGo patch 13); `Chtimes` sets the modification time only (Symbian keeps one time per file). Test: `tests/files`. wasm: not yet (`function not implemented`) |
 | `net`, `net/http` (TCP, UDP, DNS, listen) | native: yes (section "Networking"; needs NetworkServices). wasm: no |
 | `http.Get`, `http.DefaultClient` | native: through the phone's HTTP stack, so through gohttp when installed (section "System HTTP"); `http = "go"`: Go's own transport |
 | `crypto/tls`, HTTPS | native: yes, Go's own TLS 1.3 and 1.2 (section "TLS"). Roots: `C:\etc\ssl\certs\ca-certificates.crt` |
@@ -165,12 +166,14 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 |---|---|
 | `gosym/symbian` | `Log` (debug log), `Ticks`, `OnPhone`; networking: importing it registers the Symbian netdev for `net` (`SetIAP`, `IAP`, `NetUp`); `HTTPTransport` (system HTTP, `SystemHTTP`) |
 | `gosym/symbian/property` | Publish & Subscribe: `Define` (own category `Own()` needs no capability), `SetInt`/`GetInt`, `SetBytes`/`GetBytes`, `Watch` + `Wait` for changes |
-| `gosym/symbian/ipc` | Client/server IPC. Server: `Serve(name)`, `Events()` (Opened, Request, Closed), `Message` with `Int`, `Read`, `Write`, `WriteInt`, `MaxLen`, `ClientSID`, `HasCapability`, `Complete` (now or later). Client: `Connect`/`Dial` (starts the server EXE), `Call`/`Start`+`Wait` with `Int`, `In`, `Out` arguments. `Rendezvous` for servers started on demand |
+| `gosym/symbian/ipc` | Client/server IPC. Server: `Serve(name)`, `ServeSharing(name, SharableSessions)` (CServer2 TServerType, for clients that use ShareAuto), `Events()` (Opened, Request, Closed), `Message` with `Int`, `Read`, `Write`, `WriteInt`, `MaxLen`, `ClientSID`, `HasCapability`, `Complete` (now or later). Client: `Connect`/`Dial` (starts the server EXE), `Call`/`Start`+`Wait` with `Int`, `In`, `Out` arguments. `Rendezvous` for servers started on demand |
 | `gosym/symbian/metrics` | expvar-like numbers in P&S: `Counter(name)` with `Add`/`Set`, `Start(interval)`, `Publish`. The runtime's numbers (uptime, heap, allocations) are always included |
 | `gosym/symbian/metrics/auto` | `import _ "gosym/symbian/metrics/auto"`: publish the runtime numbers every 2 s, no code |
-| `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability. `WatchExits`: the end of every thread on the phone (panic category and reason, kill and terminate reasons, full thread name, process SID) through the kernel's undertaker; no capability. Section "System events" |
+| `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability. `WatchExits`: the end of every thread on the phone (panic category and reason, kill and terminate reasons, full thread name, process SID) through the kernel's undertaker; no capability. `Find` (any process by name pattern), `Start` (waits for its rendezvous), `Spawn` (does not wait), `Run` (waits for the end; returns exit type and reason, so a program's exit status), `Kill` (needs PowerMgmt). Section "System events" |
 | `gosym/symbian/connmon` | The Connection Monitor server: `Connections`, attributes (`Int`, `Uint`, `Bool`, `String`, `Package`, `Info`: access point, APN, bearer, status, data volumes, start time, client UIDs), events (`Watch`, `Next`: connection created/deleted, status, bearer, network status and registration, signal strength, packet data availability). No capability. Section "System events" |
 | `gosym/symbian/cbs` | Cell broadcast (3GPP TS 23.041): `Open` a receiver (topics, or all), `Next` gives whole messages (pages joined, repeats dropped, GSM 7-bit / UCS-2 / 8-bit decoded, language), `NextPage` the raw 88-byte pages; `IsWarning` for the public warning range 4352-6399. No capability. Section "Cell broadcast" |
+| `gosym/symbian/fileserver` | The file server's file system administration (RFs): `AddFileSystem`, `RemoveFileSystem`, `MountFileSystem` (sync or own drive thread), `DismountFileSystem`, `NotifyDismount` (with a time limit), `FileSystemName`, `Drive`, `Volume`, `CharToDrive`. The admin calls need DiskAdmin |
+| `gosym/symbian/blockdev` | Block devices under Symbian's own file systems (Nokia's FAT): `Serve(drive, Device, Options)` (IPC server `goblk.<letter>`), `Mount`, `Unmount` (finalises first), `Shutdown`. Needs the bridge `goblk.fxt` (`gosym bridge goblk`). Section "Block devices" |
 | `gosym/symbian/hwrm` | Vibration (`Vibrate`, `StopVibra`, `VibraEnabled`) and lights (`LightOn`, `LightOff`, `LightBlink` of the display / keyboard) through S60's Hardware Resource Manager. No capability. Section "Alerts". Power state: `ReadPowerState`, `WatchPowerState` (battery level 0-7, battery status, charging status). Section "Telephony and power state" |
 | `gosym/symbian/telephony` | The ETel third-party API (`CTelephony`): `BatteryInfo`, `SignalStrength`, `Indicator`, `FlightMode`, `NetworkRegistration`, `NetworkName`, `OperatorName`, `PhoneID`, and `Notify...` for the next change of each; `NetworkInfo` and `SubscriberID` need ReadDeviceData. Section "Telephony and power state" |
 | `gosym/symbian/sound` | Tones (`Tone`, also dual), sound files (`File`) and sounds from memory (`Data`, `PCM16WAV`) through MMF, with volume, priority and preference, repeats; `Wait`, `Stop`, `Playing`. One sound at a time. Section "Alerts" |
@@ -1144,12 +1147,98 @@ own 9.4 `ekern.exe`** (the composed ROM of the symbian-5800 project's Nokia-kern
 | gdb through `tools/godbg` (section "godbg") | breakpoints, registers, memory, Go backtraces of a gosym program over Wi-Fi |
 | Nil map write in a handler | `panic: ... assignment to entry in nil map`, Go thread ends, that call and later calls get -13; the phone runs on (`sydb ps`) |
 | Debug kernel's precondition checks (qembian's kernel) | no assertion |
+| Logical channels: `examples/golchan` + `client` (2026-12-17), 35 checks | all pass on both kernels: two devices (`kdevices`), version check (3.0.0 refused, KErrNotSupported), unit refused by Go, info descriptor, DoControl with raw words; `Thread` RawRead/RawWrite, DesLength/DesMaxLength, DesRead/DesWrite (also `KTruncateToMaxLength`, KErrOverflow without it); a kernel address and address 4 give KErrBadDescriptor; `Require`/`RequireRequest` give KErrPermissionDenied; DoRequest taken and completed later from a goroutine (timers of 50, 30 and 150 ms, two channels at once), DoCancel (KErrCancel), a DoRequest failed by Go (KErrArgument), a request pending at Close (KErrCancel) |
+| Synchronous DoControl through the Go thread (200 calls) | 45 us per call (qembian's debug kernel), 15 us (Nokia's kernel) |
+| Driver imports by ordinal against Nokia's `ekern.exe` | golchan 116 of 116 present |
+| Go client `examples/golchan/goclient` (`kdriver.LogicalChannel`), 29 checks | all pass on both kernels: Des, DesBuf, Mem arguments; a goroutine ran 14 times (10 ms sleeps) while a 150 ms DoRequest waited; two requests waited for in two goroutines finish in their own order; `Wait` with a 20 ms deadline times out and a second `Wait` gets the result; DoCancel; a request pending at Close gets KErrCancel |
+| From Go: DoControl / DoRequest + Wait (0 ms timer) | 50 us / 240 us (qembian's debug kernel), 15 us / 140 us (Nokia's kernel) |
+| Kernel objects by name (golchan controls 10..13, in both clients) | all pass on both kernels: the client's full name (`golchang.exe[e5800ae6]0001::gosym`); rename of an unknown device (KErrNotFound) and to an invalid name (KErrBadName); a renamed device opens under the new name only; take-over of `GoLChan.Two` by the spare device while a channel stays open on the old one (new opens reach the spare, the held channel the old device), give-back; without WriteDeviceData KErrPermissionDenied |
 
+
+### Logical channels (kchannel = "logical")
+
+With `kchannel = "logical"` the driver's channels follow Symbian's `DLogicalChannel` model instead of the `RGoKern`
+contract, so a driver in Go can implement an existing Symbian driver interface (any `RBusLogicalChannel` client:
+`DoCreate`, `DoControl`, `DoRequest`, `DoCancel`, `Close`). Example: `examples/golchan` and its test client
+`examples/golchan/client` (plain `RBusLogicalChannel` calls in C++).
+
+```
+kchannel = "logical"                    # default "calls": the RGoKern contract above
+kdevices = ["GoLChan", "GoLChan.Two"]   # logical device names (DObject names; DoCreate's aDevice); default [name]
+kversion = "2.1.0"                      # DLogicalDevice::iVersion; DoCreate checks it (Kern::QueryVersionSupported)
+kunits = "0x3"                          # iUnitsMask; not 0 sets KDeviceAllowUnit (default 0: KNullUnit only)
+kinfo = true                            # KDeviceAllowInfo: DoCreate's info descriptor reaches Go (at most 4 KB)
+```
+
+The first device is the one the loader installs (`User::LoadLogicalDevice("NAME")`, the file `NAME.ldd`); it installs
+the others with `Kern::InstallLogicalDevice`. All devices share the Go program; `Channel.Device` is the index.
+
+| Symbian | gosym (`package kernel`) |
+|---|---|
+| `DLogicalChannelBase::DoCreate(aUnit, anInfo, aVer)` | the `create` function of `ServeChannels(create)`: `Channel.Unit`, `Info`, `Version`, `Device`; return a `LogicalChannel` or an `Error` |
+| `DLogicalChannel::HandleMsg(TMessageBase*)` | `LogicalChannel.HandleMsg(*Message)`: one message at a time per channel, in order |
+| `TThreadMessage::iValue`, `iArg[0..2]` | `Message.Id`, `Message.Arg`: `>= 0` DoControl, `EMinRequestId..-1` DoRequest (`~reqNo`; `Arg[0]` is the `TRequestStatus*`), `ECancelMsg` (KMaxTInt; `Arg[0]` the mask), `ECloseMsg` |
+| `TMessageBase::Complete(r)` | `Message.Complete(r)`; a message left by `HandleMsg` gets KErrNotSupported |
+| keep `TRequestStatus*` + client `DThread*`, later `Kern::RequestComplete(DThread*, TRequestStatus*&, r)` | `Message.TakeRequest()` -> `*ClientRequest`, later `ClientRequest.Complete(r)` (9.4's form; `TClientRequest` is Symbian^3 only) |
+| a failed DoRequest: `Kern::RequestComplete(client, status, r)` | `Message.Complete(r)` with `r != KErrNone` and no `TakeRequest`: the glue completes the status |
+| `Kern::ThreadRawRead/Write`, `ThreadGetDesLength/MaxLength`, `ThreadDesRead/Write` (with `KTruncateToMaxLength`) | `Thread.RawRead/RawWrite`, `DesLength/DesMaxLength`, `DesRead/ReadDes`, `DesWrite(des, data, offset, mode)`; the `Thread` of a `Message` (until it is completed) or of a `ClientRequest` (until it is completed) |
+| capability checks in `DoCreate`/`Request` | `RequireOpen(caps...)` (every device), `RequireOpenDevice(device, caps...)` (one of `kdevices`), `Require(fn, caps...)` (DoControl), `RequireRequest(reqNo, caps...)`: checked in the client's thread; Go never sees a refused call |
+| ECloseMsg: cancel all outstanding requests | `ServeChannels` completes the requests the channel still holds with KErrCancel after `HandleMsg(ECloseMsg)` |
+
+How it runs: `DGoLogicalChannel::Request` (kglue.cpp) is `DLogicalChannel::Request` with the Go thread as the DFC
+thread: it reads a DoRequest's two arguments with `kumemget32` in the client's thread (a bad pointer panics the client,
+as in Symbian), queues the message and waits in a critical section until Go completes it. `DoCreate` and the channel's
+destructor (the client's `Close`, or its thread's death) send the create and close messages the same way. Client
+memory calls run in the Go thread with the client's `DThread` (on `OnSys`, since they take exceptions on bad
+addresses): they reach only memory the client itself can reach (user permissions; a kernel address or an unmapped one
+gives KErrBadDescriptor). A taken request keeps its client thread open; when the Go program ends, each one gets
+KErrDied. On the PC, `InjectMessage` feeds `ServeChannels` for `go test` (`channel_test.go`).
+
+#### Client side: any driver's channel from Go (`kdriver.LogicalChannel`)
+
+A gosym program (not a driver) opens and uses any logical channel with `gosym/symbian/kdriver`: a gosym driver with
+`kchannel = "logical"` or one of the phone's own drivers. `LogicalChannel` is `RBusLogicalChannel`:
+
+| Symbian | `package kdriver` |
+|---|---|
+| `User::LoadLogicalDevice(file)` | `LoadLogicalDevice(file)` (already loaded is not an error) |
+| `RBusLogicalChannel::DoCreate(device, ver, unit, NULL, info)` | `Create(device, Version{...}, unit, info)` (`KNullUnit`; info nil: none) |
+| `DoControl(fn, a1, a2)` | `ch.DoControl(fn, a1, a2)`: a negative result is an `Error` |
+| `DoRequest(reqNo, status, a1, a2)` | `ch.DoRequest(reqNo, a1, a2)` -> `*Request`; `Request.Wait(deadline)` (other goroutines run), `Request.Done()` |
+| `DoCancel(mask)`, `Close()` | `ch.DoCancel(mask)`, `ch.Close()` |
+| a number, `const TDesC8*`, `TDes8*`, a raw pointer as a1/a2 | `Word(v)`, `Des(b)` (a `TPtrC8` over b), `DesBuf(buf)` (a `TPtr8`: length len(buf), maximum cap(buf); `Bytes()` after the call), `Mem(b)` (the address of b); nil is 0 |
+
+The descriptor headers and buffers are in the program's Go memory and stay alive through the `Arg` and the `Request`
+(TinyGo's GC does not move objects): keep the `Request` until it completes, also after a `Wait` that timed out. The
+`TRequestStatus` is a slot of the runtime's request table (`symrt.cpp`), so a goroutine in `Wait` sleeps in the
+scheduler's event wait and the others run. Channels belong to the Go thread (`EOwnerThread`); at most 16 at once.
+`examples/golchan/goclient` runs the golchan checks this way.
+
+#### Kernel objects by name
+
+| Symbian | `package kernel` |
+|---|---|
+| `Kern::Containers()[TObjectType]->OpenByFullName(obj, name)` | `OpenObject(container, fullName)` (`EThread` .. `ECondVar`; exact names, case-insensitive), then `Release(obj)` |
+| `DObject::FullName(TDes&)` | `ObjectFullName(obj)`; a client thread's: `Thread.FullName()` |
+| `DObject::SetName(const TDesC*)` | `SetObjectName(obj, name)` (`Kern::ValidateName` rules) |
+
+Both kernel calls take their own locks (the container's mutex, the object's fast mutex), so no field of a kernel object
+is read. The kernel does not keep names unique and a lookup takes the first match: to take over a logical device's
+name, first rename the device that has it, then rename one of your own `kdevices` to it (`examples/golchan`, controls
+12 and 13). Channels that are open stay on their device; new `DoCreate`s find the new owner of the name. Give every
+function that renames something a `Require`.
+
+#### Publish and Subscribe from the kernel side
+
+`kernel.DeleteProperty(category, key)` is `RPropertyRef::Delete(NULL)`: it deletes a property without the owner check.
+A process that defined a property and was killed leaves it defined, and a new instance of the same program then fails
+to define it again (KErrAlreadyExists). Example: restarting the phone's USB stack (UsbWatcher, usblcif) in
+symbian-usbip.
 Not done yet (research notes in the symbian-5800 project, `work/GOLANG.md` section 9):
 
 - PDDs and hardware: Go cannot run in an interrupt. The BTrace handler (section "gotrace") shows the pattern: C in
   the interrupt, a ring, Go reads it; a DFC that signals the Go semaphore would wake Go at once instead of on a timer.
-- Asynchronous calls (`DoRequest`), a timeout for a Go thread that does not answer, a signed package for the real
+- A timeout for a Go thread that does not answer, a signed package for the real
   phone, kernel-side gdb symbols.
 
 ## godbg: gdb on the phone
@@ -1317,7 +1406,7 @@ the whole idle phone on qembian's kernel: 99.3% in the kernel's Null thread. No 
 | `runtime/kernel/gokern.h` | The contract between a gosym driver and its clients (`RGoKern`) |
 | `runtime/kernel/build-ldd.sh` | Links the driver in qembian's legacy container (the kernel SDK) |
 | `go/symbian/kernel/` | The Go side of a driver: calls, capability checks, handle arguments, kernel events, memory and ROM, the debugger, log, ticks |
-| `go/symbian/kdriver/`, `runtime/kdriverglue.cpp` | The user side: open a gosym driver's channel and call it, HAL calls, ROM addresses |
+| `go/symbian/kdriver/`, `runtime/kdriverglue.cpp` | The user side: open a gosym driver's channel and call it, any logical channel (`LogicalChannel`: RBusLogicalChannel with DoRequest), HAL calls, ROM addresses |
 | `tools/godbg/` | gdb server for the phone (section "godbg"): the user program, its driver (`driver/`), a test program (`testprog/`) |
 | `tools/gocrash/` | crash reports (section "gocrash"): the program, its driver (`driver/`), a program that crashes (`testcrash/`) |
 | `tools/gotrace/` | BTrace capture and analysis in the kernel (section "gotrace"): the program and its driver (`driver/`) |
@@ -1333,3 +1422,41 @@ objects). gosym copies a file into `sym/` only when its content changes, and ski
 did not change.
 
 Example projects: `examples/`.
+
+## Block devices
+
+`gosym/symbian/blockdev` puts a Symbian file system (Nokia's FAT, `ELocal.fsy`) on a block device that a Go program
+serves: an image, a RAM disk, a USB stick over the network. The C++ part is gosym's file server extension
+`goblk.fxt` (`runtime/fs/goblk.cpp`), built once with `gosym bridge goblk` against the S60 5th Edition SDK
+(`GOSYM_FS_EPOCROOT`); the program itself is Go only.
+
+```
+efile.exe -> ELocal.fsy (FAT) -> goblk.fxt -> IPC "goblk.E" -> blockdev.Serve -> your Device (ReadAt/WriteAt)
+```
+
+```go
+srv, err := blockdev.Serve(fileserver.DriveE, dev, blockdev.Options{})   // dev: Size, ReadAt, WriteAt, Flush
+fs, err := blockdev.Mount(fileserver.DriveE, "")                          // "": the drive's file system (Fat)
+// ... other programs use E: ...
+err = blockdev.Unmount(fileserver.DriveE, fs)                             // finalise, dismount, the drive's own media back
+srv.Stop()                                                                 // stops after the last session
+```
+
+- Install `goblk.fxt` in `\sys\bin`. It has exactly the file server's capabilities (TCB CommDD PowerMgmt ProtServ
+  DiskAdmin AllFiles): it needs a signature from a root that grants them. `Mount` and `Unmount` need DiskAdmin.
+- The drive needs a local drive (a letter mapped at boot, such as E:, the memory card slot): the file system takes
+  the drive's description from it.
+- A program must not use files on a drive it serves itself: Go's file calls block the program's one Go thread, and
+  the file server's call back to `Serve` would wait for it. Use the drive from another process. `Mount` and
+  `Unmount` may run in the serving program: `gosym/symbian/fileserver` runs every file server call off the Go thread.
+- Rules inside `goblk.fxt` (`runtime/fs/goblk.cpp`), each found by a fault or a hang in qembian: calls the file server
+  can make from its main thread (Initialise, Dismounted, Caps) never wait for something that needs the file server;
+  the factory refuses `RemoveExtension` while a drive object lives (a dismounted mount calls it later); writes come
+  from the client's thread and go through its IPC message (`RMessagePtr2::Read`/`Write`).
+- A plain dismount leaves FAT's clean-shutdown flag unset: `Unmount` finalises first (`RFs::FinaliseDrive`, looked up
+  by ordinal: 9.4 API) and, when clients keep files open (the thumbnail server), dismounts with the client notice,
+  mounts once more and finalises.
+
+Verified in qembian with the Nokia 5800 ROM: `examples/goramdisk` (a 1 MiB RAM disk on E:; files through `os` in a
+child process; 300 KB written and read back; the drive's own volume back after `Unmount`). Speed with an image file
+as the device: about 6 MB/s write, 9 MB/s read.

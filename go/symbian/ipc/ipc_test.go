@@ -167,3 +167,30 @@ func TestConnectMissingServer(t *testing.T) {
 		t.Error("connecting to a missing server must fail (KErrNotFound)")
 	}
 }
+
+func TestServeSharing(t *testing.T) {
+	server(t)
+	const name = "gosymtest-ipc-shared"
+	s, err := ServeSharing(name, SharableSessions)
+	if err != nil {
+		t.Fatalf("ServeSharing: %v", err)
+	}
+	go func() {
+		for ev := range s.Events() {
+			if ev.Kind == Request {
+				ev.Msg.Complete(7)
+			}
+		}
+	}()
+	c, err := Connect(name, Version{Major: 1}, 2)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer c.Close()
+	if r, err := c.Call(1); err != nil || r.Code != 7 {
+		t.Fatalf("call: %d, %v", r.Code, err)
+	}
+	if _, err := ServeSharing("gosymtest-ipc-bad", Sharing(3)); err == nil {
+		t.Error("a sharing value outside TServerType must fail (KErrArgument)")
+	}
+}

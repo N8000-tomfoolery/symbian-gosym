@@ -24,7 +24,7 @@ nixpath() {   # store path of a nixpkgs package, built on first use (as in the g
   echo "$p"
 }
 GO=$(nixpath go)/bin/go || exit 1
-PROJECTS=$(ls -d examples/*/ examples/*/client/ tools/*/ tools/*/driver/ tools/godbg/testprog/ tools/gocrash/testcrash/ tests/vfp/ tests/heap/ tests/workload/ tests/phonebench/ 2>/dev/null | sed 's|/$||' |
+PROJECTS=$(ls -d examples/*/ examples/*/client/ tools/*/ tools/*/driver/ tools/godbg/testprog/ tools/gocrash/testcrash/ tests/vfp/ tests/heap/ tests/workload/ tests/phonebench/ tests/files/ 2>/dev/null | sed 's|/$||' |
   while read -r d; do [ -f "$d/gosym.toml" ] && echo "$d"; done)   # gosym projects only (tools/insncount is not one)
 
 lint() {

@@ -53,8 +53,22 @@ type Server struct {
 }
 
 // Serve starts the server name. It fails with KErrAlreadyExists (-11) when another process has the name.
-func Serve(name string) (*Server, error) {
-	id := sys.SrvStart(name)
+func Serve(name string) (*Server, error) { return ServeSharing(name, UnsharableSessions) }
+
+// Sharing is CServer2::TServerType: whether a client may share its session with its other threads
+// (RSessionBase::ShareAuto) or with other processes (ShareProtected).
+type Sharing int
+
+const (
+	UnsharableSessions     Sharing = 0 // EUnsharableSessions
+	SharableSessions       Sharing = 1 // ESharableSessions: ShareAuto
+	GlobalSharableSessions Sharing = 2 // EGlobalSharableSessions: also ShareProtected
+)
+
+// ServeSharing is Serve with the session sharing of the server (CServer2's TServerType). A client that shares an
+// unsharable session is panicked (KERN-EXEC 23).
+func ServeSharing(name string, sharing Sharing) (*Server, error) {
+	id := sys.SrvStartSharing(name, int(sharing))
 	if id < 0 {
 		return nil, sys.Err("start server "+name, id)
 	}

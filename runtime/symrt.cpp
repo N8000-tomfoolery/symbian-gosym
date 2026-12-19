@@ -61,12 +61,52 @@ static TInt ReqAlloc(TReqKind aKind) {
 }
 static TBool ReqValid(TInt aId) { return aId >= 0 && aId < KMaxReqs && gReq[aId].iKind != EReqFree; }
 
+// Complete request aId (taken with GsReqStart, not yet started) at once with aErr.
+static void gs_req_release_failed(TInt aId, TInt aErr) {
+  TRequestStatus* st = &gReq[aId].iStatus;
+  *st = KRequestPending;
+  User::RequestComplete(st, aErr);
+}
 // For the other runtime files (cbsglue.cpp): take a request slot and start the operation on *aStatus; Go polls and
 // releases it like any other request (gs_req_poll, gs_req_release), and the event wait accounts for its signal. The
 // caller keeps its buffers alive until the request completes. Returns the request id, or KErrOverflow.
 TInt GsReqStart(TRequestStatus*& aStatus) {
   TInt id = ReqAlloc(EReqExt);
   if (id >= 0) aStatus = &gReq[id].iStatus;
+  return id;
+}
+
+// For the other runtime files (fsglue.cpp): run a blocking Symbian call aFn(aArg) on a short-lived worker thread and
+// complete a request with its result, so the Go thread (and every goroutine) keeps running meanwhile: a call that
+// makes another process call back into this program (the file server mounting a drive whose block device this
+// program serves) would deadlock otherwise. Go polls, awaits and releases the request id as any other. aArg must
+// stay valid until the request completes; the worker does not free it. Returns the request id or an error.
+struct TGsOffThread { TInt (*iFn)(TAny*); TAny* iArg; TRequestStatus* iStatus; TThreadId iOwner; };
+static TInt GsOffThreadMain(TAny* aJob) {
+  TGsOffThread* j = (TGsOffThread*)aJob;
+  CTrapCleanup* tc = CTrapCleanup::New();
+  TInt r = tc ? j->iFn(j->iArg) : KErrNoMemory;
+  delete tc;
+  RThread owner;
+  TRequestStatus* st = j->iStatus;
+  TInt err = owner.Open(j->iOwner);
+  delete j;
+  if (err == KErrNone) { owner.RequestComplete(st, r); owner.Close(); }
+  return KErrNone;
+}
+TInt GsRunOffThread(TInt (*aFn)(TAny*), TAny* aArg) {
+  TRequestStatus* st = NULL;
+  TInt id = GsReqStart(st);
+  if (id < 0) return id;
+  TGsOffThread* j = new TGsOffThread;
+  if (!j) { gs_req_release_failed(id, KErrNoMemory); return id; }
+  j->iFn = aFn; j->iArg = aArg; j->iStatus = st; j->iOwner = RThread().Id();
+  *st = KRequestPending;
+  RThread t;
+  // Shares this thread's heap (NULL), as the IPC server threads do; a unique name per call (KNullDesC: anonymous).
+  TInt err = t.Create(KNullDesC, GsOffThreadMain, 0x2000, NULL, j);
+  if (err != KErrNone) { delete j; gs_req_release_failed(id, err); return id; }
+  t.Resume(); t.Close();
   return id;
 }
 
@@ -172,6 +212,7 @@ struct TSrvQueue {
   TInt iHead, iCount;
   TBuf<64> iName;
   TInt iServer;   // index
+  TInt iSharing;  // CServer2::TServerType: EUnsharableSessions, ESharableSessions, EGlobalSharableSessions
 };
 
 static RFastLock gLock;
@@ -235,7 +276,7 @@ private:
 
 class CGsServer : public CServer2 {
 public:
-  explicit CGsServer(TInt aSrv) : CServer2(EPriorityStandard, EUnsharableSessions), iSrv(aSrv) {}
+  CGsServer(TInt aSrv, TInt aSharing) : CServer2(EPriorityStandard, (CServer2::TServerType)aSharing), iSrv(aSrv) {}
   CSession2* NewSessionL(const TVersion&, const RMessage2&) const {
     gLock.Wait(); TInt id = gNextSession++; gLock.Signal();
     CGsSession* s = new (ELeave) CGsSession(iSrv, id);
@@ -252,7 +293,7 @@ static TInt ServerThread(TAny* aArg) {
   CActiveScheduler* as = new CActiveScheduler;
   if (!tc || !as) { RThread::Rendezvous(KErrNoMemory); return KErrNoMemory; }
   CActiveScheduler::Install(as);
-  CGsServer* s = new CGsServer(srv);
+  CGsServer* s = new CGsServer(srv, gSrv[srv].iSharing);
   TInt err = s ? s->Start(gSrv[srv].iName) : KErrNoMemory;
   RThread::Rendezvous(err);
   if (err == KErrNone) CActiveScheduler::Start();
@@ -262,15 +303,17 @@ static TInt ServerThread(TAny* aArg) {
 
 extern "C" {
 
-// Start an IPC server with this name. Returns a server id, or KErrAlreadyExists when the name is taken.
-int gs_srv_start(const char* name, int len) {
+// Start an IPC server with this name and session sharing (CServer2::TServerType). Returns a server id, or
+// KErrAlreadyExists when the name is taken.
+int gs_srv_start_sharing(const char* name, int len, int sharing) {
+  if (sharing < CServer2::EUnsharableSessions || sharing > CServer2::EGlobalSharableSessions) return KErrArgument;
   if (!gLockMade) { TInt e = gLock.CreateLocal(); if (e != KErrNone) return e; gLockMade = ETrue; }
   TInt id = 0;
   while (id < KMaxServers && gSrv[id].iUsed) id++;
   if (id == KMaxServers) return KErrOverflow;
   TSrvQueue& q = gSrv[id];
   q.iName.Copy(TPtrC8((const TUint8*)name, Min(len, q.iName.MaxLength())));
-  q.iHead = q.iCount = 0; q.iUsed = ETrue;
+  q.iHead = q.iCount = 0; q.iUsed = ETrue; q.iSharing = sharing;
   RThread t;
   TBuf<80> tn; tn.Copy(_L("gosym-ipc-")); tn.Append(q.iName.Left(60));
   // Shares this thread's heap (NULL); a small stack is enough for queueing.
@@ -282,6 +325,7 @@ int gs_srv_start(const char* name, int len) {
   if (st.Int() != KErrNone) { q.iUsed = EFalse; return st.Int(); }
   return id;
 }
+int gs_srv_start(const char* name, int len) { return gs_srv_start_sharing(name, len, CServer2::EUnsharableSessions); }
 // Next event of server id: returns 1 with the session, function (-1 connect, -2 disconnect, else the message
 // function) and message handle (-1 for connect/disconnect); 0 when none is queued.
 int gs_srv_next(int id, int* session, int* fn, int* slot) {
@@ -412,6 +456,86 @@ int gs_proc_start(const char* exe, int elen, const char* args, int alen) {
   return err;
 }
 void gs_proc_rendezvous(int err) { RProcess::Rendezvous(err); }
+// Run exe with args and wait until it ends (RProcess::Logon). The result is KErrNone with *aType (TExitType) and
+// *aReason set, or a negative error when the process could not be started.
+int gs_proc_run(const char* exe, int elen, const char* args, int alen, int* aType, int* aReason) {
+  TFileName e; e.Copy(TPtrC8((const TUint8*)exe, Min(elen, e.MaxLength())));
+  HBufC* a = HBufC::New(alen + 1);
+  if (!a) return KErrNoMemory;
+  a->Des().Copy(TPtrC8((const TUint8*)args, alen));
+  RProcess p;
+  TInt err = p.Create(e, *a);
+  delete a;
+  if (err != KErrNone) return err;
+  TRequestStatus st;
+  p.Logon(st);
+  if (st != KRequestPending) p.Kill(KErrNone); else p.Resume();
+  User::WaitForRequest(st);
+  *aType = p.ExitType();
+  *aReason = p.ExitReason();
+  p.Close();
+  return KErrNone;
+}
+// The full names of the running processes that match the pattern, '\n'-separated into out (at most max bytes): the
+// length written.
+int gs_proc_find(const char* pat, int plen, char* out, int max) {
+  TFullName p; p.Copy(TPtrC8((const TUint8*)pat, Min(plen, p.MaxLength())));
+  TFindProcess find(p);
+  TFullName name;
+  TPtr8 o((TUint8*)out, 0, max);
+  while (find.Next(name) == KErrNone) {
+    RProcess proc;
+    if (proc.Open(find) != KErrNone) continue;
+    TBool live = proc.ExitType() == EExitPending;
+    proc.Close();
+    if (!live || o.Length() + name.Length() + 1 > max) continue;
+    TBuf8<KMaxFullName> n8; n8.Copy(name);
+    o.Append(n8); o.Append('\n');
+  }
+  return o.Length();
+}
+// Starts an EXE without waiting for it (RProcess::Create, Resume).
+int gs_proc_spawn(const char* exe, int elen, const char* args, int alen) {
+  TFileName e; e.Copy(TPtrC8((const TUint8*)exe, Min(elen, e.MaxLength())));
+  HBufC* a = HBufC::New(alen + 1);
+  if (!a) return KErrNoMemory;
+  a->Des().Copy(TPtrC8((const TUint8*)args, alen));
+  RProcess p;
+  TInt err = p.Create(e, *a);
+  delete a;
+  if (err != KErrNone) return err;
+  p.Resume();
+  p.Close();
+  return KErrNone;
+}
+// Kills the processes whose full name matches the pattern (TFindProcess; RProcess::Kill needs PowerMgmt): the number
+// killed, or an error.
+// Kills the processes that match when it is called: their ids are collected first, so a process that starts while
+// they die (a server that a client restarts at once) is not chased; a walk that killed as it went found each new
+// instance and killed it too, for ever.
+int gs_proc_kill(const char* pat, int plen, int reason) {
+  TFullName p; p.Copy(TPtrC8((const TUint8*)pat, Min(plen, p.MaxLength())));
+  const TInt KMaxKill = 32;
+  TProcessId ids[KMaxKill];
+  TInt count = 0;
+  TFindProcess find(p);
+  TFullName name;
+  while (count < KMaxKill && find.Next(name) == KErrNone) {
+    RProcess proc;
+    TInt r = proc.Open(find);
+    if (r != KErrNone) continue;       // ended meanwhile
+    if (proc.ExitType() == EExitPending) ids[count++] = proc.Id();
+    proc.Close();
+  }
+  TInt n = 0;
+  for (TInt i = 0; i < count; i++) {
+    RProcess proc;
+    if (proc.Open(ids[i]) != KErrNone) continue;
+    if (proc.ExitType() == EExitPending) { proc.Kill(reason); n++; }
+    proc.Close();
+  }
+  return n;
+}
 
 }  // extern "C"
 
