@@ -109,6 +109,8 @@ sources = []              # native: own Symbian C/C++ files (outside the Go pack
 libraries = []            # native: extra Symbian libraries, e.g. ["efsrv.lib"]
 debug = false             # native: keep debug info (DWARF) and optimise less; also --debug on the command line
 ui = false                # native: true = an S60 app with a window (gosym/symbian/ui) instead of the console
+autostart = false         # true: the phone's startup list starts the program at each boot (registered at install)
+menu = true               # false: no entry in the phone's menu (a hidden app registration); not with ui = true
 kind = "exe"              # exe; ldd: a kernel driver; kext: a kernel extension (section "Kernel drivers"; kheap_kb, kgstack_kb, kpriority)
                           # ldd/kext: kchannel = "logical" with kdevices, kversion, kunits, kinfo (section "Logical channels")
 version = "1.0.0"
@@ -121,6 +123,12 @@ Own C/C++ code (native backend), when the Go packages below do not cover a Symbi
 libraries in `libraries`. Go calls them through cgo declarations; TinyGo's check link needs weak stand-ins in a `.c`
 file of the package (pattern: `go/symbian/internal/sys/sys_native.c`). `console = false` gives a program without a
 window, for example a server.
+
+A program that must run at each boot: `autostart = true` adds a startup-list resource (`[UID3].rsc` in
+`\private\101f875a\import`). Only the phone's installer registers it, so install the package on the phone (PC Suite,
+or open the SIS on the phone); `gosym install` and `sydb sis install` skip that step. Verified on a real 5800 (S60 5th
+Edition). With `menu = false` the program has a hidden app registration: it has no icon in the menu, but the startup
+list, `RApaLsSession` and the file name still start it.
 
 | Compiler | Backend | EXE size (`examples/gowasm`) | Build | Notes |
 |---|---|---|---|---|
@@ -172,7 +180,7 @@ Symbian services so that programs need no C++ of their own. Native backend; in o
 | `gosym/symbian/proc` | `List`: the running gosym programs (PID, SID, threads, Go thread CPU time, code and data size). Found through their worker thread `gosym`; no capability. `WatchExits`: the end of every thread on the phone (panic category and reason, kill and terminate reasons, full thread name, process SID) through the kernel's undertaker; no capability. `Find` (any process by name pattern), `Start` (waits for its rendezvous), `Spawn` (does not wait), `Run` (waits for the end; returns exit type and reason, so a program's exit status), `Kill` (needs PowerMgmt). Section "System events" |
 | `gosym/symbian/connmon` | The Connection Monitor server: `Connections`, attributes (`Int`, `Uint`, `Bool`, `String`, `Package`, `Info`: access point, APN, bearer, status, data volumes, start time, client UIDs), events (`Watch`, `Next`: connection created/deleted, status, bearer, network status and registration, signal strength, packet data availability). No capability. Section "System events" |
 | `gosym/symbian/cbs` | Cell broadcast (3GPP TS 23.041): `Open` a receiver (topics, or all), `Next` gives whole messages (pages joined, repeats dropped, GSM 7-bit / UCS-2 / 8-bit decoded, language), `NextPage` the raw 88-byte pages; `IsWarning` for the public warning range 4352-6399. No capability. Section "Cell broadcast" |
-| `gosym/symbian/fileserver` | The file server's file system administration (RFs): `AddFileSystem`, `RemoveFileSystem`, `MountFileSystem` (sync or own drive thread), `DismountFileSystem`, `NotifyDismount` (with a time limit), `FileSystemName`, `Drive`, `Volume`, `CharToDrive`. The admin calls need DiskAdmin |
+| `gosym/symbian/fileserver` | The file server's file system administration (RFs): `AddFileSystem`, `RemoveFileSystem`, `MountFileSystem` (sync or own drive thread), `DismountFileSystem`, `NotifyDismount` (with a time limit), `FileSystemName`, `Drive`, `Volume`, `RemountDrive` (`RemountForceMediaChange`: restarts a removable drive as a removal and insert would), `CharToDrive`. The admin calls need DiskAdmin |
 | `gosym/symbian/blockdev` | Block devices under Symbian's own file systems (Nokia's FAT): `Serve(drive, Device, Options)` (IPC server `goblk.<letter>`), `Mount`, `Unmount` (finalises first), `Shutdown`. Needs the bridge `goblk.fxt` (`gosym bridge goblk`). Section "Block devices" |
 | `gosym/symbian/hwrm` | Vibration (`Vibrate`, `StopVibra`, `VibraEnabled`) and lights (`LightOn`, `LightOff`, `LightBlink` of the display / keyboard) through S60's Hardware Resource Manager. No capability. Section "Alerts". Power state: `ReadPowerState`, `WatchPowerState` (battery level 0-7, battery status, charging status). Section "Telephony and power state" |
 | `gosym/symbian/telephony` | The ETel third-party API (`CTelephony`): `BatteryInfo`, `SignalStrength`, `Indicator`, `FlightMode`, `NetworkRegistration`, `NetworkName`, `OperatorName`, `PhoneID`, and `Notify...` for the next change of each; `NetworkInfo` and `SubscriberID` need ReadDeviceData. Section "Telephony and power state" |

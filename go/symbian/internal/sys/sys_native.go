@@ -439,6 +439,7 @@ const (
 	fsVolume
 	fsExtName
 	fsOpenFiles
+	fsRemount
 )
 
 type fsArgs struct {
@@ -491,6 +492,7 @@ func FsMountExt(name, ext string, drive int, sync bool) int {
 	return fsRun(fsMountExt, fsArgs{name: name, ext: ext, drive: drive, a: b2i(sync)})
 }
 func FsFinalise(drive, mode int) int { return fsRun(fsFinalise, fsArgs{drive: drive, a: mode}) }
+func FsRemount(drive, flags int) int { return fsRun(fsRemount, fsArgs{drive: drive, a: flags}) }
 func FsNotifyDismount(drive, mode, timeoutMs int) int {
 	return fsRun(fsNotifyDismount, fsArgs{drive: drive, a: mode, b: timeoutMs})
 }

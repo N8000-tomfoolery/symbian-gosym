@@ -139,6 +139,20 @@ func FinaliseDrive(drive int, mode FinaliseMode) error {
 // FinaliseDrives is RFs::FinaliseDrives: FinaliseDrive for every drive (as before a power-down).
 func FinaliseDrives() error { return sys.Err("FinaliseDrives", sys.FsFinalise(-1, 0)) }
 
+// RemountFlags are the flags of RFs::RemountDrive, passed to the media driver.
+type RemountFlags uint32
+
+// RemountForceMediaChange (KMediaRemountForceMediaChange) makes the local media subsystem force a media change on
+// the drive's socket, as a removal and insert of the medium do: a memory card is powered up and started again.
+const RemountForceMediaChange RemountFlags = 1
+
+// RemountDrive is RFs::RemountDrive without mount information: the file server remounts the drive and passes flags to
+// the media driver. Needs DiskAdmin. With RemountForceMediaChange the call can return KErrNotReady (-18) while the
+// medium restarts: check the result with Volume.
+func RemountDrive(drive int, flags RemountFlags) error {
+	return sys.Err("RemountDrive", sys.FsRemount(drive, int(flags)))
+}
+
 // DismountMode is TNotifyDismountMode.
 type DismountMode int
 

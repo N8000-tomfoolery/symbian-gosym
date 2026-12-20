@@ -307,13 +307,27 @@ static int DoVolume(int aDrive, long long* aSizes, unsigned* aUid, char* aName, 
     return ToUtf8(aName, aMax, vi.iName);
     }
 
+// RFs::RemountDrive(aDrive, NULL, aFlags): the file server remounts the drive; with flag 1
+// (KMediaRemountForceMediaChange in later f32file.h) the local media subsystem forces a media change on the socket,
+// as a card removal and insert do. On the 5800 it returns KErrNotReady (-18) while the card restarts.
+static int DoRemount(int aDrive, int aFlags)
+    {
+    RFs fs;
+    TInt err = fs.Connect();
+    if (err != KErrNone)
+        return err;
+    err = fs.RemountDrive(aDrive, NULL, (TUint)aFlags);
+    fs.Close();
+    return err;
+    }
+
 }  // namespace
 
 // ---- every call runs on a worker thread (GsRunOffThread, symrt.cpp): the Go thread keeps serving meanwhile ----
 TInt GsRunOffThread(TInt (*aFn)(TAny*), TAny* aArg);
 
 namespace {
-enum TFsOp { EAdd, ERemove, EMount, EExt, EMountExt, EFinalise, EDismount, ENotifyDismount, EName, EDrive, EVolume, EExtName, EOpenFiles };
+enum TFsOp { EAdd, ERemove, EMount, EExt, EMountExt, EFinalise, EDismount, ENotifyDismount, EName, EDrive, EVolume, EExtName, EOpenFiles, ERemount };
 struct TFsJob {
     TInt iOp;
     TBuf8<256> iName, iExt;
@@ -341,6 +355,7 @@ TInt FsJobRun(TAny* aJob)
         case EVolume: r = DoVolume(j->iDrive, j->iSizes, j->iUid, j->iOut, j->iOutMax); break;
         case EExtName: r = DoExtName(j->iDrive, j->iA, j->iOut, j->iOutMax); break;
         case EOpenFiles: r = DoOpenFiles(j->iOut, j->iOutMax); break;
+        case ERemount: r = DoRemount(j->iDrive, j->iA); break;
         default: r = KErrArgument;
         }
     delete j;

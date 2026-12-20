@@ -117,6 +117,7 @@ func FsDismount(name string, drive int) int                  { return notSupport
 func FsExt(op int, name string, drive int) int               { return notSupported }
 func FsMountExt(name, ext string, drive int, sync bool) int  { return notSupported }
 func FsFinalise(drive, mode int) int                         { return notSupported }
+func FsRemount(drive, flags int) int                         { return notSupported }
 func FsExtName(drive, pos int) (string, int)                 { return "", notSupported }
 func FsOpenFiles() (string, int)                             { return "", notSupported }
 func BackupStart(flag int) (uintptr, int)                    { return 0, notSupported }
